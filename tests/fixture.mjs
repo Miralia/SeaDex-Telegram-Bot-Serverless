@@ -9,7 +9,7 @@ export function fixture(t) {
   const sql = new DatabaseSync(':memory:')
   t.after(() => sql.close())
   for (const file of readdirSync('schema').sort()) {
-    if (!file.endsWith('.sql') || file === '0003_metadata_aliases.sql') continue
+    if (!file.endsWith('.sql')) continue
     sql.exec(readFileSync('schema/' + file, 'utf8'))
   }
   const calls = []

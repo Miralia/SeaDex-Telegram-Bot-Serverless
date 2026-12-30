@@ -59,24 +59,27 @@ command -v sqlite3 >/dev/null || { printf 'sqlite3 is required\n' >&2; exit 2; }
 
 MANIFEST="$ARCHIVE.manifest.json"
 
-# 0001_initial.sql already declares columns that 0003 later re-adds, so a replay
-# from scratch reports "duplicate column name" once. Every other error is fatal.
 apply_schema() {
-  local db="$1" file output
+  local db="$1" file
   for file in "$PROJECT_DIR"/schema/[0-9]*.sql; do
-    if ! output="$(sqlite3 "$db" < "$file" 2>&1)"; then
-      if grep -q "duplicate column name" <<<"$output"; then continue; fi
-      printf 'schema %s failed: %s\n' "$(basename "$file")" "$output" >&2
-      return 1
-    fi
+    sqlite3 -bail "$db" < "$file"
   done
 }
+
+if [[ -f "$MANIFEST" ]]; then
+  expected_sha="$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).sha256' "$MANIFEST")"
+  actual_sha="$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')"
+  [[ "$expected_sha" == "$actual_sha" ]] || { echo "SHA-256 mismatch" >&2; exit 1; }
+elif [[ "$MODE" == "verify" ]]; then
+  echo "Verification requires the archive manifest" >&2
+  exit 1
+fi
 
 rebuild() {
   local db="$1"
   rm -f "$db"
   apply_schema "$db"
-  gunzip -c "$ARCHIVE" | sqlite3 "$db"
+  gunzip -c "$ARCHIVE" | sqlite3 -bail "$db"
   # contentless-free FTS5 table: repopulate exactly like build-metadata.ts does.
   sqlite3 "$db" "INSERT INTO anime_metadata_fts(rowid, anilist_id, title, search_text)
                  SELECT anilist_id, anilist_id, title, search_text FROM anime_metadata;"
@@ -116,14 +119,15 @@ EOF
   read -r -p "Type the database name to continue: " answer
   [[ "$answer" == "$D1_DATABASE" ]] || { printf 'aborted\n' >&2; exit 1; }
 
+  mkdir -p "$PROJECT_DIR/.wrangler"
   WRANGLER_CONFIG="$(mktemp "$PROJECT_DIR/.wrangler/restore-wrangler.XXXXXX.toml")"
   trap 'rm -f "$WRANGLER_CONFIG"' EXIT
   bash "$SCRIPT_DIR/prepare-wrangler-config.sh" "$WRANGLER_CONFIG"
   TMP_SQL="$(mktemp "$PROJECT_DIR/.wrangler/restore-XXXXXX.sql")"
   trap 'rm -f "$WRANGLER_CONFIG" "$TMP_SQL"' EXIT
 
-  # The triggers would repopulate entry_torrents while entries reload; drop them
-  # and let the wipe plus the explicit rebuild below handle the derived tables.
+  gunzip -c "$ARCHIVE" > "$TMP_SQL"
+  if [[ -f "$MANIFEST" ]]; then "$SCRIPT_DIR/restore-d1.sh" --verify "$ARCHIVE"; fi
   npx wrangler d1 execute "$D1_DATABASE" --config "$WRANGLER_CONFIG" --remote --yes --command \
     "PRAGMA foreign_keys=OFF;
      DELETE FROM entry_torrents; DELETE FROM entries; DELETE FROM torrents;
@@ -132,7 +136,6 @@ EOF
      DELETE FROM stats; DELETE FROM sync_diffs; DELETE FROM sync_runs;
      DELETE FROM sync_state; DELETE FROM telegram_update_dedupe;
      DELETE FROM schema_migrations;"
-  gunzip -c "$ARCHIVE" > "$TMP_SQL"
   npx wrangler d1 execute "$D1_DATABASE" --config "$WRANGLER_CONFIG" --remote --yes --file "$TMP_SQL"
   npx wrangler d1 execute "$D1_DATABASE" --config "$WRANGLER_CONFIG" --remote --yes --file "$PROJECT_DIR/schema/0010_entry_torrents.sql"
   npx wrangler d1 execute "$D1_DATABASE" --config "$WRANGLER_CONFIG" --remote --yes --command \
@@ -143,7 +146,7 @@ EOF
 fi
 
 if [[ "$MODE" == "verify" ]]; then
-  TARGET="$(mktemp -t seadex-restore-XXXXXX.db)"
+  TARGET="$(mktemp "${TMPDIR:-/tmp}/seadex-restore-XXXXXX")"
   trap 'rm -f "$TARGET"' EXIT
 fi
 
@@ -156,28 +159,7 @@ rebuild "$TARGET"
 
 if [[ "$MODE" == "verify" ]]; then
   printf 'restored: %s\n' "$(report "$TARGET")"
-  if [[ -f "$MANIFEST" ]] && command -v node >/dev/null; then
-    expected="$(node -e '
-      const fs = require("fs")
-      const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"))
-      const c = m.row_counts
-      process.stdout.write(`entries=${c.entries} torrents=${c.torrents} anime_metadata=${c.anime_metadata} sync_state=${c.sync_state} outbox=${c.notification_outbox} sync_runs=${c.sync_runs} sync_diffs=${c.sync_diffs}`)
-    ' "$MANIFEST")"
-    actual="$(sqlite3 "$TARGET" "SELECT 'entries='||(SELECT COUNT(*) FROM entries)||
-                                      ' torrents='||(SELECT COUNT(*) FROM torrents)||
-                                      ' anime_metadata='||(SELECT COUNT(*) FROM anime_metadata)||
-                                      ' sync_state='||(SELECT COUNT(*) FROM sync_state)||
-                                      ' outbox='||(SELECT COUNT(*) FROM notification_outbox)||
-                                      ' sync_runs='||(SELECT COUNT(*) FROM sync_runs)||
-                                      ' sync_diffs='||(SELECT COUNT(*) FROM sync_diffs);")"
-    if [[ "$expected" != "$actual" ]]; then
-      printf 'VERIFY FAILED\nexpected: %s\nactual:   %s\n' "$expected" "$actual" >&2
-      exit 1
-    fi
-    printf 'manifest counts match: %s\n' "$actual"
-  else
-    printf 'no manifest next to the archive; counts reported above only\n'
-  fi
+  node "$SCRIPT_DIR/verify-d1.mjs" "$TARGET" "$MANIFEST"
   printf 'OK\n'
   exit 0
 fi

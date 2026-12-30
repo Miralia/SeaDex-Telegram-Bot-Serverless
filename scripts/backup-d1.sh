@@ -71,13 +71,20 @@ for table in "${TABLES[@]}"; do TABLE_ARGS+=(--table "$table"); done
 printf 'Backing up %s (%s table(s))...\n' "$D1_DATABASE" "${#TABLES[@]}"
 # --no-schema: the schema is rebuilt from schema/*.sql so it stays reviewable in
 # git; the dump only carries rows.
-npx wrangler d1 export "$D1_DATABASE" \
-  --config "$WRANGLER_CONFIG" \
-  --remote \
-  --no-schema \
-  --skip-confirmation \
-  --output "$TMP_SQL" \
-  "${TABLE_ARGS[@]}"
+for attempt in 1 2 3; do
+  rm -f "$TMP_SQL"
+  if npx wrangler d1 export "$D1_DATABASE" \
+    --config "$WRANGLER_CONFIG" \
+    --remote \
+    --no-schema \
+    --skip-confirmation \
+    --output "$TMP_SQL" \
+    "${TABLE_ARGS[@]}"; then
+    break
+  fi
+  if [[ "$attempt" == 3 ]]; then exit 1; fi
+  sleep "$((attempt * 5))"
+done
 
 if [[ ! -s "$TMP_SQL" ]]; then
   printf '%s\n' "export produced an empty dump" >&2
@@ -143,6 +150,9 @@ fs.writeFileSync(`${archive}.manifest.json`, `${JSON.stringify(manifest, null, 2
 printf 'archive:  %s (%s)\n' "$ARCHIVE" "$(du -h "$ARCHIVE" | awk '{print $1}')"
 printf 'sha256:   %s\n' "$SHA256"
 printf 'bookmark: %s\n' "${BOOKMARK:-unknown}"
+
+# Validate before publishing to any destination, including optional copies.
+"$SCRIPT_DIR/restore-d1.sh" --verify "$ARCHIVE"
 
 if [[ -n "${R2_BACKUP_BUCKET:-}" ]]; then
   printf 'uploading to r2://%s ...\n' "$R2_BACKUP_BUCKET"

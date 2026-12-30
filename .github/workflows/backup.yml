@@ -20,6 +20,7 @@ permissions:
 jobs:
   backup:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: production
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -38,16 +39,13 @@ jobs:
           cache: npm
       - run: npm ci
 
-      - name: Back up the database
-        run: ./scripts/backup-d1.sh backups
-
-      - name: Restore the backup and compare row counts
+      - name: Export, restore and verify D1
         run: |
           command -v sqlite3 >/dev/null || {
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends sqlite3
           }
-          ./scripts/restore-d1.sh --verify "$(ls backups/*.sql.gz)"
+          ./scripts/backup-d1.sh backups
 
       - uses: actions/upload-artifact@v4
         with:
@@ -57,6 +55,8 @@ jobs:
             backups/*.sql.gz.sha256
             backups/*.sql.gz.manifest.json
           retention-days: 14
+          if-no-files-found: error
+          overwrite: true
 
       - name: Summary
         if: always()
@@ -66,6 +66,7 @@ jobs:
             echo
             for manifest in backups/*.manifest.json; do
               [ -f "$manifest" ] || continue
+              # shellcheck disable=SC2016
               node -e '
                 const fs = require("fs")
                 const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"))
