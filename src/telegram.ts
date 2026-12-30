@@ -171,7 +171,7 @@ async function telegramOnce(env: Env, method: string, body: Record<string, unkno
   return payload as Record<string, unknown>
 }
 
-async function telegram(env: Env, method: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+async function telegram(env: Env, method: string, body: Record<string, unknown>, deferRateLimit = false): Promise<Record<string, unknown>> {
   let requestBody = body
   let usedPlainFallback = false
   const sends = TELEGRAM_SEND_METHODS.has(method)
@@ -195,6 +195,7 @@ async function telegram(env: Env, method: string, body: Record<string, unknown>)
       // Only a 429 proves a send was refused. Everything else may already be
       // published, and re-sending is what duplicates posts, so those failures
       // are surfaced for the outbox to record rather than retried here.
+      if (deferRateLimit && apiError.status === 429) throw apiError
       const canRetry = sends ? apiError.status === 429 && !apiError.deliveryUnknown : apiError.retryable
       if (!canRetry || attempt === TELEGRAM_MAX_ATTEMPTS - 1) throw apiError
       await sleep(retryDelay(attempt, apiError.retryAfter))
@@ -344,7 +345,8 @@ async function sendRichMessage(
   metadata: AnimeMetadata,
   text: string,
   replyMarkup: unknown,
-  replyTo?: number
+  replyTo?: number,
+  deferRateLimit = false
 ): Promise<void> {
   const caption = limitText(text, TELEGRAM_CAPTION_LIMIT)
   const picture = formatPictureUrl(metadata.picture)
@@ -357,7 +359,7 @@ async function sendRichMessage(
         parse_mode: "MarkdownV2",
         reply_markup: replyMarkup,
         reply_parameters: replyTo ? { message_id: replyTo } : undefined
-      })
+      }, deferRateLimit)
       return
     } catch (error) {
       // Fall back only for Telegram's invalid-photo response.
@@ -369,7 +371,7 @@ async function sendRichMessage(
     ...formattedTextBody(text),
     reply_markup: replyMarkup,
     reply_parameters: replyTo ? { message_id: replyTo } : undefined
-  })
+  }, deferRateLimit)
 }
 
 async function sendAnime(env: Env, chatId: string | number, metadata: AnimeMetadata, replyTo?: number, knownEntry?: SeaDexEntry | null): Promise<void> {
@@ -488,7 +490,7 @@ export async function notifyPushes(env: Env, metadata: AnimeMetadata, caption: s
 
 /** Send one push notification. Sync uses this primitive through its durable outbox. */
 export async function sendPush(env: Env, chatId: string, metadata: AnimeMetadata, caption: string, replyMarkup: unknown): Promise<void> {
-  await sendRichMessage(env, chatId, metadata, caption, replyMarkup)
+  await sendRichMessage(env, chatId, metadata, caption, replyMarkup, undefined, true)
 }
 
 async function editInlineResult(env: Env, inlineMessageId: string, anime: Awaited<ReturnType<typeof getAnime>>): Promise<void> {
@@ -853,6 +855,10 @@ export async function handleTelegramUpdate(env: Env, update: TelegramUpdate): Pr
     if (Number.isSafeInteger(updateId)) await markUpdateDone(env.DB, updateId)
   } catch (error) {
     console.error("Telegram update handling failed", { updateId, error: String(error) })
+    if (error instanceof TelegramApiError && error.deliveryUnknown) {
+      if (Number.isSafeInteger(updateId)) await markUpdateDone(env.DB, updateId)
+      return
+    }
     const message = update.message
     if (message?.chat?.id !== undefined) {
       try {
