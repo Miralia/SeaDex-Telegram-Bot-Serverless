@@ -3,6 +3,7 @@ import worker from '../src/worker.ts'
 import assert from 'node:assert/strict'
 import { runSyncTick, nextWatermark, updatedRecords } from '../src/sync.ts'
 import { fixture } from './fixture.mjs'
+import { getRandomAnime } from '../src/repository.ts'
 
 test('idle tick probes both feeds without any writes', async t => {
   const { env, sql, requests, calls } = fixture(t)
@@ -56,6 +57,28 @@ for (const [text, expected, budget] of [['/stats', /Entries/, 3], ['/random', /B
     assert.doesNotMatch(calls.flat().join(" "), /files|DELETE FROM telegram/)
   })
 }
+
+test('random lookup skips gaps, incomplete entries and missing IDs in one query', async t => {
+  const { sql, env, calls } = fixture(t)
+  sql.exec(`INSERT INTO entries(rowid, id, alid, incomplete, updated) VALUES
+    (3, 'incomplete', 3, 1, 'now'), (4, 'missing', NULL, 0, 'now'), (10000, 'other', 5, 0, 'now')`)
+  const draws = [1, 2, 3, 9999, 0, 0]
+  let attempts = 0
+  sql.function('random', () => BigInt(draws[attempts++] ?? 1))
+  const picked = await getRandomAnime(env.DB)
+  assert.equal(picked.entry.id, 'other')
+  assert.equal(picked.metadata, null)
+  assert.equal(attempts, 6)
+  assert.equal(calls.length, 1)
+
+  // All later draws land in a gap, forcing the fallback.
+  sql.exec("DELETE FROM entries WHERE id='other'")
+  assert.equal((await getRandomAnime(env.DB)).metadata.title, 'Bocchi')
+  sql.exec("DELETE FROM entries WHERE id='e'")
+  assert.deepEqual(await getRandomAnime(env.DB), { entry: null, metadata: null })
+  sql.exec('DELETE FROM entries')
+  assert.deepEqual(await getRandomAnime(env.DB), { entry: null, metadata: null })
+})
 
 test('unrelated messages are free and expired claims are reclaimable before cleanup', async t => {
   const { webhook, sql, calls, sent } = fixture(t)

@@ -151,10 +151,22 @@ export async function findEntriesByTorrentIds(db: D1Database, torrentIds: string
 }
 
 export async function getRandomAnime(db: D1Database) {
+  // Draw exact rowids so gaps never favor the next entry. Six misses are rare
+  // on a dense catalog. COALESCE falls back to a full draw on sparse tables.
   const row = await db.prepare(
-    `SELECT e.*, m.anilist_id, m.title, m.picture_url, m.thumbnail_url, m.type, m.season_year
+    `WITH bounds AS MATERIALIZED (
+       SELECT (SELECT min(rowid) FROM entries) AS lo, (SELECT max(rowid) FROM entries) AS hi
+     ), samples AS MATERIALIZED (
+       SELECT lo + abs(random()) % (hi - lo + 1) AS candidate
+       FROM bounds CROSS JOIN (VALUES (1),(2),(3),(4),(5),(6))
+     )
+     SELECT e.*, m.anilist_id, m.title, m.picture_url, m.thumbnail_url, m.type, m.season_year
      FROM entries e LEFT JOIN anime_metadata m ON m.anilist_id = e.alid
-     WHERE e.rowid = (SELECT rowid FROM entries WHERE incomplete = 0 AND alid IS NOT NULL ORDER BY RANDOM() LIMIT 1)`
+     WHERE e.rowid = coalesce(
+       (SELECT x.rowid FROM samples CROSS JOIN entries x
+        WHERE x.rowid = candidate AND x.incomplete = 0 AND x.alid IS NOT NULL LIMIT 1),
+       (SELECT rowid FROM entries WHERE incomplete = 0 AND alid IS NOT NULL ORDER BY random() LIMIT 1)
+     )`
   ).first<Record<string, unknown> & MetadataRow>()
   return { entry: row ? parseEntry(row) : null, metadata: row?.anilist_id ? asMetadata(row) : null }
 }
