@@ -10,7 +10,7 @@ test('idle tick probes both feeds without any writes', async t => {
   await runSyncTick(env)
   assert.equal(changes(), before)
   assert.deepEqual(requests.map(url => url.searchParams.get('fields')), ['id,updated', 'id,updated'])
-  assert.equal(calls.length, 8)
+  assert.equal(calls.length, 1)
 })
 
 test('same timestamp across pages preserves all frontier IDs, including legacy timestamps', () => {
@@ -43,11 +43,34 @@ test('simultaneous Telegram redelivery claims one update', async t => {
   assert.match(sent[0].text, /Bocchi/)
 })
 
-for (const [text, expected, budget] of [['/stats', /Entries/, 5], ['/random', /Bocchi/, 7], ['/show 1', /Bocchi/, 6], ['/search Bocchi', /Bocchi/, 6]]) {
+for (const [text, expected, budget] of [['/stats', /Entries/, 3], ['/random', /Bocchi/, 4], ['/show 1', /Bocchi/, 4], ['/search Bocchi', /Bocchi/, 5]]) {
   test(text + ' database budget and rendered reply', async t => {
     const { calls, sent, webhook } = fixture(t)
     assert.equal((await webhook(text)).status, 200)
     assert.match(sent[0].text, expected)
     assert.ok(calls.length <= budget)
+    assert.doesNotMatch(calls.flat().join(" "), /files|DELETE FROM telegram/)
   })
 }
+
+test('unrelated messages are free and expired claims are reclaimable before cleanup', async t => {
+  const { webhook, sql, calls, sent } = fixture(t)
+  await webhook('hello')
+  assert.equal(calls.length, 0)
+  sql.exec("INSERT INTO telegram_update_dedupe VALUES (1, 'processing', '2000-01-01'), (2, 'done', '2000-01-01')")
+  for (const id of [1, 2, 1, 2]) await webhook('/start', id)
+  assert.equal(sent.length, 2)
+})
+
+test('skip aggregate scans for text edits, refresh when membership changes', async t => {
+  const { env, calls, sql, feeds } = fixture(t)
+  const entry = feeds.entries[0]
+  entry.updated = '2026-01-02 00:00:00.000Z'
+  entry.notes = 'text'
+  await runSyncTick(env)
+  assert.doesNotMatch(calls.flat().join(' '), /SUM[(]/)
+  entry.updated = '2026-01-03 00:00:00.000Z'
+  entry.incomplete = true
+  await runSyncTick(env)
+  assert.equal(sql.prepare('SELECT incomplete_count FROM stats').get().incomplete_count, 1)
+})

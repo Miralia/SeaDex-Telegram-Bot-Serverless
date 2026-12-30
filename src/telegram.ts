@@ -1,4 +1,4 @@
-import { findEntryByAniList, findEntryById, getMetadata, getRandomEntry, getStats, getTorrents, searchMetadata } from "./repository"
+import { findEntryByAniList, getAnime, getMetadata, getRandomAnime, getStats, getTorrents, searchMetadata } from "./repository"
 import { buildUpdateNotification } from "./notifications"
 import eastAsianWidth from "eastasianwidth"
 import type { AnimeMetadata, Env, SeaDexEntry, SeaDexTorrent, TelegramUpdate } from "./types"
@@ -371,13 +371,13 @@ async function sendRichMessage(
   })
 }
 
-async function sendAnime(env: Env, chatId: string | number, metadata: AnimeMetadata, replyTo?: number): Promise<void> {
-  const entry = await findEntryByAniList(env.DB, metadata.anilistId)
+async function sendAnime(env: Env, chatId: string | number, metadata: AnimeMetadata, replyTo?: number, knownEntry?: SeaDexEntry | null): Promise<void> {
+  const entry = knownEntry === undefined ? await findEntryByAniList(env.DB, metadata.anilistId) : knownEntry
   if (!entry) {
     await sendMarkdown(env, chatId, `*${escapeMarkdown(metadata.title)}*\n\n${escapeMarkdown("This anime exists in AniList but not in SeaDex yet.")}`, undefined, replyTo)
     return
   }
-  const torrents = await getTorrents(env.DB, entry.trs)
+  const torrents = await getTorrents(env.DB, entry.trs, "display")
   const caption = [`*${escapeMarkdown(metadata.title)}*`, "", ...releaseLines(torrents, entry)].join("\n")
   const replyMarkup = { inline_keyboard: buttons(metadata, torrents) }
   await sendRichMessage(env, chatId, metadata, caption, replyMarkup, replyTo)
@@ -490,18 +490,17 @@ export async function sendPush(env: Env, chatId: string, metadata: AnimeMetadata
   await sendRichMessage(env, chatId, metadata, caption, replyMarkup)
 }
 
-async function editInlineResult(env: Env, inlineMessageId: string, alid: number): Promise<void> {
-  const metadata = await getMetadata(env.DB, alid)
+async function editInlineResult(env: Env, inlineMessageId: string, anime: Awaited<ReturnType<typeof getAnime>>): Promise<void> {
+  const { metadata, entry } = anime
   if (!metadata) {
     await telegram(env, "editMessageText", { inline_message_id: inlineMessageId, text: "No results found for this anime." })
     return
   }
-  const entry = await findEntryByAniList(env.DB, alid)
   if (!entry) {
     await telegram(env, "editMessageText", { inline_message_id: inlineMessageId, text: `*${escapeMarkdown(metadata.title)}*\n\n${escapeMarkdown("This anime exists in AniList but not in SeaDex yet.")}`, parse_mode: "MarkdownV2" })
     return
   }
-  const torrents = await getTorrents(env.DB, entry.trs)
+  const torrents = await getTorrents(env.DB, entry.trs, "display")
   const caption = searchCaption(metadata, torrents, entry)
   const replyMarkup = { inline_keyboard: buttons(metadata, torrents) }
   if (metadata.picture && Array.from(caption).length <= TELEGRAM_CAPTION_LIMIT) {
@@ -557,23 +556,14 @@ function guestRandomResult(): Record<string, unknown> {
 async function claimUpdate(db: D1Database, updateId: number): Promise<boolean> {
   const now = new Date().toISOString()
   try {
-    // Store only a bounded technical dedupe set.
-    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
-    await db.prepare("DELETE FROM telegram_update_dedupe WHERE updated_at < ?").bind(cutoff).run()
-    const inserted = await db.prepare(
-      "INSERT OR IGNORE INTO telegram_update_dedupe(update_id, state, updated_at) VALUES (?, 'processing', ?)"
-    ).bind(updateId, now).run()
-    if (Number(inserted.meta.changes ?? 0) > 0) return true
-    const existing = await db.prepare(
-      "SELECT state, updated_at FROM telegram_update_dedupe WHERE update_id = ?"
-    ).bind(updateId).first<{ state: string; updated_at: string }>()
-    if (!existing || existing.state === "done") return false
-    const age = Date.now() - Date.parse(existing.updated_at)
-    if (!Number.isFinite(age) || age < 5 * 60_000) return false
-    const reclaimed = await db.prepare(
-      "UPDATE telegram_update_dedupe SET state = 'processing', updated_at = ? WHERE update_id = ? AND state = 'processing' AND updated_at = ?"
-    ).bind(now, updateId, existing.updated_at).run()
-    return Number(reclaimed.meta.changes ?? 0) > 0
+    const stale = new Date(Date.now() - 5 * 60_000).toISOString()
+    const expired = new Date(Date.now() - 24 * 60 * 60_000).toISOString()
+    const claimed = await db.prepare(
+      `INSERT INTO telegram_update_dedupe(update_id, state, updated_at) VALUES (?, 'processing', ?)
+       ON CONFLICT(update_id) DO UPDATE SET state='processing', updated_at=excluded.updated_at
+       WHERE (state='processing' AND updated_at <= ?) OR updated_at < ?`
+    ).bind(updateId, now, stale, expired).run()
+    return claimed.meta.changes > 0
   } catch (error) {
     // Missing dedupe storage must not block a user response.
     console.warn("Telegram update dedupe unavailable", String(error))
@@ -623,10 +613,11 @@ async function findGuestMetadata(env: Env, query: string): Promise<AnimeMetadata
   return (await searchMetadata(env.DB, query, 1))[0] ?? null
 }
 
-async function editGuestResult(env: Env, sent: TelegramSentMessage, alid: number): Promise<void> {
+async function editGuestResult(env: Env, sent: TelegramSentMessage, metadata: AnimeMetadata, knownEntry?: SeaDexEntry): Promise<void> {
   if (!sent.inline_message_id) return
   try {
-    await editInlineResult(env, sent.inline_message_id, alid)
+    const entry = knownEntry ?? await findEntryByAniList(env.DB, metadata.anilistId)
+    await editInlineResult(env, sent.inline_message_id, { metadata, entry })
   } catch (error) {
     // The query is already answered; retrying may target an expired ID.
     console.error("Telegram guest result edit failed", String(error))
@@ -656,9 +647,9 @@ async function handleGuestMessage(env: Env, message: NonNullable<TelegramUpdate[
   }
 
   if (!query) {
-    let entry: SeaDexEntry | null
+    let random
     try {
-      entry = await getRandomEntry(env.DB)
+      random = await getRandomAnime(env.DB)
     } catch (error) {
       console.error("Telegram guest random lookup failed", String(error))
       await answerGuestQuery(env, guestQueryId, guestPlainResult(
@@ -668,20 +659,9 @@ async function handleGuestMessage(env: Env, message: NonNullable<TelegramUpdate[
       ))
       return
     }
+    const { entry, metadata } = random
     if (!entry?.alid) {
       await answerGuestQuery(env, guestQueryId, guestPlainResult("guest_no_entries", "No entries", "No entries found"))
-      return
-    }
-    let metadata: AnimeMetadata | null
-    try {
-      metadata = await getMetadata(env.DB, entry.alid)
-    } catch (error) {
-      console.error("Telegram guest random metadata lookup failed", String(error))
-      await answerGuestQuery(env, guestQueryId, guestPlainResult(
-        "guest_search_error",
-        "Search unavailable",
-        "Search is temporarily unavailable."
-      ))
       return
     }
     if (!metadata) {
@@ -693,7 +673,7 @@ async function handleGuestMessage(env: Env, message: NonNullable<TelegramUpdate[
       return
     }
     const sent = await answerGuestQuery(env, guestQueryId, guestRandomResult())
-    await editGuestResult(env, sent, metadata.anilistId)
+    await editGuestResult(env, sent, metadata, entry)
     return
   }
 
@@ -719,7 +699,7 @@ async function handleGuestMessage(env: Env, message: NonNullable<TelegramUpdate[
   }
 
   const sent = await answerGuestQuery(env, guestQueryId, guestMetadataResult(metadata))
-  await editGuestResult(env, sent, metadata.anilistId)
+  await editGuestResult(env, sent, metadata)
 }
 
 async function handleGuestMention(env: Env, message: NonNullable<TelegramUpdate["message"]>, text: string): Promise<boolean> {
@@ -732,17 +712,16 @@ async function handleGuestMention(env: Env, message: NonNullable<TelegramUpdate[
   const query = extractMentionQuery(text, username)
   if (query === null) return false
   if (!query) {
-    const entry = await getRandomEntry(env.DB)
+    const { entry, metadata } = await getRandomAnime(env.DB)
     if (!entry?.alid) {
       await sendText(env, message.chat.id, "No entries found", message.message_id)
       return true
     }
-    const metadata = await getMetadata(env.DB, entry.alid)
     if (!metadata) {
       await sendText(env, message.chat.id, `Anime (${entry.alid}) is waiting for metadata.`, message.message_id)
       return true
     }
-    await sendAnime(env, message.chat.id, metadata, message.message_id)
+    await sendAnime(env, message.chat.id, metadata, message.message_id, entry)
     return true
   }
   const results = await searchMetadata(env.DB, query)
@@ -775,18 +754,18 @@ async function routeTelegramUpdate(env: Env, update: TelegramUpdate): Promise<vo
     const resultId = update.chosen_inline_result.result_id
     const alid = resultId.startsWith("show_") ? Number(resultId.slice(5)) : Number(resultId)
     if (resultId === "random") {
-      const entry = await getRandomEntry(env.DB)
+      const { entry, metadata } = await getRandomAnime(env.DB)
       if (!entry) {
         await telegram(env, "editMessageText", { inline_message_id: update.chosen_inline_result.inline_message_id, text: "No entries found" })
       } else if (!entry.alid) {
         await telegram(env, "editMessageText", { inline_message_id: update.chosen_inline_result.inline_message_id, text: "Random entry has no AniList ID" })
-      } else if (!await getMetadata(env.DB, entry.alid)) {
+      } else if (!metadata) {
         await telegram(env, "editMessageText", { inline_message_id: update.chosen_inline_result.inline_message_id, text: "Random entry has no metadata" })
       } else {
-        await editInlineResult(env, update.chosen_inline_result.inline_message_id, entry.alid)
+        await editInlineResult(env, update.chosen_inline_result.inline_message_id, { metadata, entry })
       }
     } else if (Number.isSafeInteger(alid) && alid > 0) {
-      await editInlineResult(env, update.chosen_inline_result.inline_message_id, alid)
+      await editInlineResult(env, update.chosen_inline_result.inline_message_id, await getAnime(env.DB, alid))
     }
     return
   }
@@ -810,17 +789,16 @@ async function routeTelegramUpdate(env: Env, update: TelegramUpdate): Promise<vo
     return
   }
   if (/^\/random(?:@\w+)?(?:\s|$)/i.test(text)) {
-    const entry = await getRandomEntry(env.DB)
+    const { entry, metadata } = await getRandomAnime(env.DB)
     if (!entry?.alid) {
       await sendText(env, chatId, "No entries found", message.message_id)
       return
     }
-    const metadata = await getMetadata(env.DB, entry.alid)
     if (!metadata) {
       await sendText(env, chatId, `Anime (${entry.alid}) is waiting for metadata.`, message.message_id)
       return
     }
-    await sendAnime(env, chatId, metadata, message.message_id)
+    await sendAnime(env, chatId, metadata, message.message_id, entry)
     return
   }
 
@@ -841,9 +819,9 @@ async function routeTelegramUpdate(env: Env, update: TelegramUpdate): Promise<vo
   if (command) {
     const [, name, argument] = command
     if (name.toLowerCase() === "show" && /^\d+$/.test(argument)) {
-      const metadata = await getMetadata(env.DB, Number(argument))
+      const { metadata, entry } = await getAnime(env.DB, Number(argument))
       if (!metadata) await sendText(env, chatId, `No anime found with AniList ID: ${argument}`, message.message_id)
-      else await sendAnime(env, chatId, metadata, message.message_id)
+      else await sendAnime(env, chatId, metadata, message.message_id, entry)
       return
     }
     await handleSearch(env, chatId, argument, message.message_id)
@@ -857,6 +835,15 @@ async function routeTelegramUpdate(env: Env, update: TelegramUpdate): Promise<vo
 }
 
 export async function handleTelegramUpdate(env: Env, update: TelegramUpdate): Promise<void> {
+  const message = update.message
+  if (message && !update.guest_message && !update.inline_query && !update.callback_query && !update.chosen_inline_result) {
+    const text = message.text?.trim()
+    if (!text) return
+    if (!text.startsWith("/")) {
+      const username = env.TELEGRAM_BOT_USERNAME?.trim().replace(/^@/, "")
+      if (username ? extractMentionQuery(text, username) === null : !message.entities?.some(entity => entity.type === "mention")) return
+    }
+  }
   const updateId = update.update_id
   const claimed = Number.isSafeInteger(updateId) ? await claimUpdate(env.DB, updateId) : true
   if (!claimed) return

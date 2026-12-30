@@ -173,23 +173,40 @@ export async function refreshStats(db: D1Database): Promise<void> {
   ).run()
 }
 
-async function state<T>(db: D1Database, name: string): Promise<T | null> {
-  const row = await db.prepare("SELECT value FROM sync_state WHERE name = ?").bind(name).first<{ value: string }>()
-  if (!row) return null
-  const parsed = JSON.parse(row.value) as T
-  if (name.endsWith("_watermark") && parsed && typeof parsed === "object") {
-    const value = parsed as T & { updated?: unknown; ids?: unknown }
-    if (!Array.isArray(value.ids)) value.ids = []
-    return value
+type SyncState = {
+  initial_sync?: InitialState
+  sync_initialized?: { completedAt?: string }
+  stats_dirty?: boolean
+  entries_watermark?: Watermark
+  torrents_watermark?: Watermark
+  entries_probe?: string
+  torrents_probe?: string
+}
+
+type OutboxRow = { id: number; payload: string; attempts: number; max_attempts: number }
+
+async function loadTick(db: D1Database): Promise<{ state: SyncState; due: OutboxRow[] }> {
+  const [snapshot, pending] = await db.batch([
+    db.prepare(
+      `SELECT name, value FROM sync_state WHERE name IN (
+         'initial_sync', 'sync_initialized', 'stats_dirty', 'entries_watermark',
+         'torrents_watermark', 'entries_probe', 'torrents_probe')`
+    ),
+    db.prepare(
+      `SELECT id, payload, attempts, max_attempts FROM notification_outbox
+       WHERE sent_at IS NULL AND failed_at IS NULL AND available_at <= ? ORDER BY id LIMIT 20`
+    ).bind(now())
+  ])
+  const rows = snapshot.results as { name: string; value: string }[]
+  const state: SyncState = Object.fromEntries(rows.map(row => [row.name, JSON.parse(row.value)]))
+  for (const watermark of [state.entries_watermark, state.torrents_watermark]) {
+    if (watermark && !Array.isArray(watermark.ids)) watermark.ids = []
   }
-  return parsed
+  return { state, due: pending.results as OutboxRow[] }
 }
 
 async function saveState(db: D1Database, name: string, value: unknown): Promise<void> {
-  await db.prepare(
-    `INSERT INTO sync_state(name, value, updated_at) VALUES (?, ?, ?)
-     ON CONFLICT(name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
-  ).bind(name, JSON.stringify(value), now()).run()
+  await stateUpsert(db, name, value).run()
 }
 
 async function clearState(db: D1Database, name: string): Promise<void> {
@@ -512,10 +529,7 @@ async function deliverOutbox(env: Env, id: number, payload: OutboxPayload, attem
   }
 }
 
-async function retryNotificationOutbox(env: Env): Promise<void> {
-  const { results } = await env.DB.prepare(
-    "SELECT id, payload, attempts, max_attempts FROM notification_outbox WHERE sent_at IS NULL AND failed_at IS NULL AND available_at <= ? ORDER BY id LIMIT 20"
-  ).bind(now()).all<{ id: number; payload: string; attempts: number; max_attempts: number }>()
+async function retryNotificationOutbox(env: Env, results: OutboxRow[]): Promise<void> {
   for (const row of results) {
     try {
       const payload = JSON.parse(row.payload) as OutboxPayload
@@ -569,6 +583,7 @@ async function changedPages(
   env: Env,
   collection: "entries" | "torrents",
   watermark: Watermark | null,
+  previousProbe: string | undefined,
   force = false,
   relatedTorrentIds: Set<string> = new Set()
 ): Promise<{ records: Record<string, unknown>[]; probe: string; probeChanged: boolean }> {
@@ -580,7 +595,6 @@ async function changedPages(
   // with `fields=id,updated` and only download the records once the probe moves.
   const probePage = await page(env, collection, 1, PROBE_FIELDS)
   const probe = probeHash(probePage.items)
-  const previousProbe = await state<string>(env.DB, `${collection}_probe`)
   const probeChanged = previousProbe !== probe
   if (!force && watermark && !probeChanged) return { records, probe, probeChanged }
   const includeKnownFrontier = force || probeChanged
@@ -676,12 +690,13 @@ function torrentAuditDiff(id: string, before: SeaDexTorrent | null, after: SeaDe
   return { type: "updated", entityType: "torrent", entityId: id, diff }
 }
 
-async function incremental(env: Env): Promise<void> {
+async function incremental(env: Env, state: SyncState): Promise<void> {
   const started = Date.now()
-  const entryWatermark = await state<Watermark>(env.DB, "entries_watermark")
-  const torrentWatermark = await state<Watermark>(env.DB, "torrents_watermark")
+  const entryWatermark = state.entries_watermark ?? null
+  const torrentWatermark = state.torrents_watermark ?? null
   let [entryFeed, torrentFeed] = await Promise.all([
-    changedPages(env, "entries", entryWatermark), changedPages(env, "torrents", torrentWatermark)
+    changedPages(env, "entries", entryWatermark, state.entries_probe),
+    changedPages(env, "torrents", torrentWatermark, state.torrents_probe)
   ])
   const changedTorrentIds = [...new Set(torrentFeed.records.map((record) => String(record.id ?? "")).filter(Boolean))]
   const oldTorrents = new Map<string, SeaDexTorrent | null>()
@@ -690,7 +705,7 @@ async function incremental(env: Env): Promise<void> {
   const newTorrentIds = new Set(changedTorrentIds.filter((id) => !oldTorrents.get(id)))
   // Scan entries when new torrents may precede their parent entry in the feed.
   if (newTorrentIds.size) {
-    const relatedFeed = await changedPages(env, "entries", entryWatermark, true, newTorrentIds)
+    const relatedFeed = await changedPages(env, "entries", entryWatermark, state.entries_probe, true, newTorrentIds)
     const records = new Map<string, Record<string, unknown>>()
     for (const record of [...entryFeed.records, ...relatedFeed.records]) {
       const id = String(record.id ?? "")
@@ -877,10 +892,16 @@ async function incremental(env: Env): Promise<void> {
   for (const [key, statement] of auditStatements) if (!consumedAudit.has(key)) dataGroups.push([statement])
   for (const [entryId, statements] of notificationStatements) if (!consumedNotifications.has(entryId)) dataGroups.push(statements)
   // Persist the dirty marker with the data batch so a later retry can repair stats after a partial failure.
-  dataGroups.unshift([stateUpsert(env.DB, "stats_dirty", true)])
+  const statsChanged = [...pending.values()].some(item =>
+    !item.old || "incomplete" in item.changes || "trs" in item.changes
+  ) || [...remoteTorrents].some(([id, current]) => {
+    const previous = oldTorrents.get(id)
+    return !previous || previous.isBest !== current.isBest || previous.tracker !== current.tracker
+  })
+  if (statsChanged) dataGroups.unshift([stateUpsert(env.DB, "stats_dirty", true)])
   const stateStatements: D1PreparedStatement[] = []
-  if (entryNext) stateStatements.push(stateUpsert(env.DB, "entries_watermark", entryNext))
-  if (torrentNext) stateStatements.push(stateUpsert(env.DB, "torrents_watermark", torrentNext))
+  if (entryNext && entryRecords.length) stateStatements.push(stateUpsert(env.DB, "entries_watermark", entryNext))
+  if (torrentNext && torrentRecords.length) stateStatements.push(stateUpsert(env.DB, "torrents_watermark", torrentNext))
   if (entryFeed.probeChanged) stateStatements.push(stateUpsert(env.DB, "entries_probe", entryFeed.probe))
   if (torrentFeed.probeChanged) stateStatements.push(stateUpsert(env.DB, "torrents_probe", torrentFeed.probe))
   // Advance watermarks only after idempotent source and outbox writes complete.
@@ -898,8 +919,10 @@ async function incremental(env: Env): Promise<void> {
       ).bind(notification.serialized).first<{ id: number; attempts: number; max_attempts: number }>()
       if (row) await deliverOutbox(env, row.id, notification.payload, Number(row.attempts ?? 0), Number(row.max_attempts ?? OUTBOX_MAX_ATTEMPTS))
     }
-    await refreshStats(env.DB)
-    await clearState(env.DB, "stats_dirty")
+    if (statsChanged) {
+      await refreshStats(env.DB)
+      await clearState(env.DB, "stats_dirty")
+    }
     await finishSyncRun(env.DB, syncRunId, {
       entriesAdded: auditDiffs.filter((diff) => diff.entityType === "entry" && diff.type === "added").length,
       entriesUpdated: auditDiffs.filter((diff) => diff.entityType === "entry" && diff.type === "updated").length,
@@ -919,11 +942,10 @@ async function incremental(env: Env): Promise<void> {
 }
 
 export async function runSyncTick(env: Env): Promise<void> {
-  await retryNotificationOutbox(env)
-  const initial = await state<InitialState>(env.DB, "initial_sync")
-  if (initial) return initialPage(env, initial)
-  const initialized = await state<{ completedAt?: string }>(env.DB, "sync_initialized")
-  if (!initialized) {
+  const { state, due } = await loadTick(env.DB)
+  await retryNotificationOutbox(env, due)
+  if (state.initial_sync) return initialPage(env, state.initial_sync)
+  if (!state.sync_initialized) {
     const [entryPresent, torrentPresent] = await Promise.all([
       env.DB.prepare("SELECT 1 AS present FROM entries LIMIT 1").first<{ present: number }>(),
       env.DB.prepare("SELECT 1 AS present FROM torrents LIMIT 1").first<{ present: number }>()
@@ -936,10 +958,10 @@ export async function runSyncTick(env: Env): Promise<void> {
     // skip the presence probes.
     await saveState(env.DB, "sync_initialized", { completedAt: now() })
   }
-  if (await state<boolean>(env.DB, "stats_dirty")) {
+  if (state.stats_dirty) {
     await refreshStats(env.DB)
     await clearState(env.DB, "stats_dirty")
   }
   // incremental() refreshes stats only after a batch changes data. Avoid a full-table reconciliation on every tick.
-  await incremental(env)
+  await incremental(env, state)
 }

@@ -23,10 +23,14 @@ function asMetadata(row: MetadataRow): AnimeMetadata {
   }
 }
 
-export async function getMetadata(db: D1Database, anilistId: number): Promise<AnimeMetadata | null> {
-  const row = await db.prepare(
+function metadataStatement(db: D1Database, anilistId: number): D1PreparedStatement {
+  return db.prepare(
     "SELECT anilist_id, title, picture_url, thumbnail_url, type, season_year FROM anime_metadata WHERE anilist_id = ?"
-  ).bind(anilistId).first<MetadataRow>()
+  ).bind(anilistId)
+}
+
+export async function getMetadata(db: D1Database, anilistId: number): Promise<AnimeMetadata | null> {
+  const row = await metadataStatement(db, anilistId).first<MetadataRow>()
   return row ? asMetadata(row) : null
 }
 
@@ -68,11 +72,24 @@ export async function searchMetadata(db: D1Database, query: string, limit = 10):
   return ranked.slice(0, Math.min(Math.max(limit, 1), 20)).map(({ row }) => asMetadata(row))
 }
 
+function entryStatement(db: D1Database, anilistId: number): D1PreparedStatement {
+  return db.prepare(
+    "SELECT id, alid, incomplete, notes, comparison, trs, theoretical_best, created, updated FROM entries WHERE alid = ? LIMIT 1"
+  ).bind(anilistId)
+}
+
 export async function findEntryByAniList(db: D1Database, anilistId: number): Promise<SeaDexEntry | null> {
-  const row = await db.prepare(
-    "SELECT id, alid, incomplete, notes, comparison, trs, theoretical_best, created, updated FROM entries WHERE alid = ?"
-  ).bind(anilistId).first<Record<string, unknown>>()
+  const row = await entryStatement(db, anilistId).first<Record<string, unknown>>()
   return row ? parseEntry(row) : null
+}
+
+export async function getAnime(db: D1Database, anilistId: number) {
+  const [metadata, entries] = await db.batch<Record<string, unknown>>([metadataStatement(db, anilistId), entryStatement(db, anilistId)])
+  const row = metadata.results[0] as MetadataRow | undefined
+  return {
+    metadata: row ? asMetadata(row) : null,
+    entry: entries.results.length ? parseEntry(entries.results[0]) : null
+  }
 }
 
 export async function findEntryById(db: D1Database, id: string): Promise<SeaDexEntry | null> {
@@ -119,27 +136,21 @@ export async function findEntriesByTorrentIds(db: D1Database, torrentIds: string
   return [...byId.values()]
 }
 
-export async function getRandomEntry(db: D1Database): Promise<SeaDexEntry | null> {
+export async function getRandomAnime(db: D1Database) {
   const row = await db.prepare(
-    "SELECT id, alid, incomplete, notes, comparison, trs, theoretical_best, created, updated FROM entries WHERE incomplete = 0 AND alid IS NOT NULL ORDER BY RANDOM() LIMIT 1"
-  ).first<Record<string, unknown>>()
-  return row ? parseEntry(row) : null
+    `SELECT e.*, m.anilist_id, m.title, m.picture_url, m.thumbnail_url, m.type, m.season_year
+     FROM entries e LEFT JOIN anime_metadata m ON m.anilist_id = e.alid
+     WHERE e.rowid = (SELECT rowid FROM entries WHERE incomplete = 0 AND alid IS NOT NULL ORDER BY RANDOM() LIMIT 1)`
+  ).first<Record<string, unknown> & MetadataRow>()
+  return { entry: row ? parseEntry(row) : null, metadata: row?.anilist_id ? asMetadata(row) : null }
 }
 
 export async function getStats(db: D1Database): Promise<BotStats> {
-  const [row, metadataStats] = await Promise.all([
-    db.prepare(
-      `SELECT entry_count, torrent_count, nyaa_torrent_count, pt_torrent_count,
-              best_entry_count, alt_entry_count, incomplete_count, completion_rate,
-              metadata_count, updated_at
-         FROM stats WHERE id = 1`
-    ).first<Record<string, unknown>>(),
-    db.prepare("SELECT raw_record_count FROM metadata_stats WHERE id = 1")
-      .first<{ raw_record_count: number }>()
-  ])
-  // Keep the raw upstream count; anime_metadata is deduplicated.
-  const cachedMetadata = Number(row?.metadata_count ?? 0)
-  const metadata = cachedMetadata || Number(metadataStats?.raw_record_count ?? 0)
+  const row = await db.prepare(
+    `SELECT s.*, m.raw_record_count FROM (SELECT 1 AS id) seed
+     LEFT JOIN stats s ON s.id = seed.id LEFT JOIN metadata_stats m ON m.id = seed.id`
+  ).first<Record<string, unknown>>()
+  const metadata = Number(row?.metadata_count ?? 0) || Number(row?.raw_record_count ?? 0)
   return {
     entries: Number(row?.entry_count ?? 0),
     torrents: Number(row?.torrent_count ?? 0),
@@ -154,14 +165,15 @@ export async function getStats(db: D1Database): Promise<BotStats> {
   }
 }
 
-export async function getTorrents(db: D1Database, torrentIds: string[]): Promise<SeaDexTorrent[]> {
+export async function getTorrents(db: D1Database, torrentIds: string[], mode: "full" | "display" = "full"): Promise<SeaDexTorrent[]> {
   if (!torrentIds.length) return []
   const byId = new Map<string, SeaDexTorrent>()
+  const extra = mode === "full" ? ", info_hash, files, created, updated" : ""
   for (let offset = 0; offset < torrentIds.length; offset += 100) {
     const chunk = torrentIds.slice(offset, offset + 100)
     const placeholders = chunk.map(() => "?").join(", ")
     const { results } = await db.prepare(
-      `SELECT id, url, info_hash, release_group, tracker, is_best, dual_audio, grouped_url, tags, files, created, updated
+      `SELECT id, url, release_group, tracker, is_best, dual_audio, grouped_url, tags${extra}
        FROM torrents WHERE id IN (${placeholders})`
     ).bind(...chunk).all<Record<string, unknown>>()
     for (const row of results) {
@@ -196,7 +208,7 @@ function parseEntry(row: Record<string, unknown>): SeaDexEntry {
     trs: parseJsonArray(row.trs).filter((item): item is string => typeof item === "string"),
     theoreticalBest: typeof row.theoretical_best === "string" ? row.theoretical_best : null,
     created: typeof row.created === "string" ? row.created : null,
-    updated: String(row.updated)
+    updated: String(row.updated ?? "")
   }
 }
 
@@ -213,6 +225,6 @@ function parseTorrent(row: Record<string, unknown>): SeaDexTorrent {
     tags: parseJsonArray(row.tags).filter((item): item is string => typeof item === "string"),
     files: parseJsonArray(row.files),
     created: typeof row.created === "string" ? row.created : null,
-    updated: String(row.updated)
+    updated: String(row.updated ?? "")
   }
 }

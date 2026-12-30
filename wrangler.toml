@@ -7,7 +7,7 @@ compatibility_date = "2026-08-06"
 # the next tick, so a five-minute schedule adds up to five minutes of lag on top
 # of the sync itself. One minute matches the previous always-on deployment while
 # the probe below keeps the per-tick upstream cost small.
-crons = ["* * * * *"]
+crons = ["* * * * *", "17 * * * *"]
 
 [[d1_databases]]
 binding = "DB"

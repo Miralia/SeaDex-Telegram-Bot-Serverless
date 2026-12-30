@@ -80,7 +80,16 @@ const worker: ExportedHandler<Env, SyncMessage> = {
     return json({ error: "not found" }, 404)
   },
 
-  async scheduled(_, env): Promise<void> {
+  async scheduled(event, env): Promise<void> {
+    if (event.cron === "17 * * * *") {
+      const cutoff = new Date(Date.now() - 86_400_000).toISOString()
+      await env.DB.prepare(
+        `DELETE FROM telegram_update_dedupe WHERE update_id IN (
+           SELECT update_id FROM telegram_update_dedupe WHERE updated_at < ? ORDER BY updated_at LIMIT 2000
+         )`
+      ).bind(cutoff).run()
+      return
+    }
     console.log("SeaDex scheduled sync: enqueueing sync_tick")
     await env.SYNC_QUEUE.send({ kind: "sync_tick" })
   },
