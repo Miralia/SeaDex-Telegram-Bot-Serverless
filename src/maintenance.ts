@@ -18,7 +18,8 @@ async function github(path: string, token: string, method = "GET", body?: unknow
     },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(15_000),
-    redirect: "error"
+    // workerd supports manual redirects. Reject 3xx below before sending credentials elsewhere.
+    redirect: "manual"
   })
   if (!response.ok) {
     await response.body?.cancel()
