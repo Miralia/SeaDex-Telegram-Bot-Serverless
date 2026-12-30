@@ -1,5 +1,6 @@
 export interface Env {
   DB: D1Database
+  MAINTENANCE_APP?: string
   SYNC_QUEUE: Queue<SyncMessage>
   PUBLIC_API_RATE_LIMITER?: RateLimit
   TELEGRAM_BOT_TOKEN: string

@@ -1,3 +1,4 @@
+import { maintain, readiness } from "./maintenance"
 import { replaySyncNotifications } from "./audit"
 import { getMetadata, searchMetadata } from "./repository"
 import { runSyncTick } from "./sync"
@@ -38,6 +39,17 @@ const worker: ExportedHandler<Env, SyncMessage> = {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url)
     if (request.method === "GET" && url.pathname === "/health") return json({ ok: true })
+
+    if (request.method === "GET" && url.pathname === "/health/ready") {
+      const limited = await publicApiLimit(request, env)
+      if (limited) return limited
+      try {
+        const status = await readiness(env)
+        return json(status, status.ok ? 200 : 503)
+      } catch {
+        return json({ ok: false }, 503)
+      }
+    }
 
     if (request.method === "GET" && url.pathname === "/api/search") {
       const query = url.searchParams.get("q") ?? ""
@@ -82,13 +94,7 @@ const worker: ExportedHandler<Env, SyncMessage> = {
 
   async scheduled(event, env): Promise<void> {
     if (event.cron === "17 * * * *") {
-      const cutoff = new Date(Date.now() - 86_400_000).toISOString()
-      await env.DB.prepare(
-        `DELETE FROM telegram_update_dedupe WHERE update_id IN (
-           SELECT update_id FROM telegram_update_dedupe WHERE updated_at < ? ORDER BY updated_at LIMIT 2000
-         )`
-      ).bind(cutoff).run()
-      return
+      return maintain(env)
     }
     await env.SYNC_QUEUE.send({ kind: "sync_tick", scheduledAt: event.scheduledTime })
   },
