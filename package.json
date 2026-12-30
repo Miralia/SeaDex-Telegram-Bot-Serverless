@@ -15,13 +15,13 @@
     "restore:d1:verify": "./scripts/restore-d1.sh --verify"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20260804.1",
-    "@types/node": "^24.3.0",
-    "esbuild": "0.28.1",
-    "miniflare": "5.20260801.0-alpha",
-    "tsx": "^4.23.9",
+    "@cloudflare/workers-types": "^5.20261227.1",
+    "@types/node": "^24.19.5",
+    "esbuild": "^0.28.2",
+    "miniflare": "^5.20261217.1",
+    "tsx": "^4.23.18",
     "typescript": "^5.9.3",
-    "wrangler": "^4.119.0"
+    "wrangler": "^4.177.0"
   },
   "dependencies": {
     "eastasianwidth": "^0.2.0",

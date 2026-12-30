@@ -34,31 +34,41 @@ test('workerd runs the hourly GitHub check and refuses redirects', { timeout: 20
   const calls = []
   let redirect = false
   const updated = new Date().toISOString()
+  async function github(request) {
+    const url = new URL(request.url)
+    calls.push(url.pathname)
+    assert.equal(url.origin, 'https://api.github.com')
+    const auth = request.headers.get('authorization')
+    if (url.pathname === '/app/installations/2/access_tokens') {
+      assert.equal(request.method, 'POST')
+      await jwtVerify(auth.slice(7), publicKey, { issuer: '1', algorithms: ['RS256'] })
+      assert.deepEqual(await request.json(), { repositories: ['repo'], permissions: { actions: 'write' } })
+      if (redirect) return Response.redirect('https://other.invalid/', 302)
+      return Response.json({ token: 'mock' })
+    }
+    assert.equal(auth, 'Bearer mock')
+    if (url.pathname.endsWith('/runs')) {
+      return Response.json({ workflow_runs: [{ status: 'completed', conclusion: 'success', updated_at: updated }] })
+    }
+    return Response.json({ state: 'active' })
+  }
   const mf = new Miniflare({
     cf: false,
-    modules: true,
-    compatibilityDate: '2026-08-06',
-    script: bundle.outputFiles[0].text,
-    bindings: { MAINTENANCE_APP: JSON.stringify(app) },
-    d1Databases: ['DB'],
-    async outboundService(request) {
-      const url = new URL(request.url)
-      calls.push(url.pathname)
-      assert.equal(url.origin, 'https://api.github.com')
-      const auth = request.headers.get('authorization')
-      if (url.pathname === '/app/installations/2/access_tokens') {
-        assert.equal(request.method, 'POST')
-        await jwtVerify(auth.slice(7), publicKey, { issuer: '1', algorithms: ['RS256'] })
-        assert.deepEqual(await request.json(), { repositories: ['repo'], permissions: { actions: 'write' } })
-        if (redirect) return Response.redirect('https://other.invalid/', 302)
-        return Response.json({ token: 'mock' })
-      }
-      assert.equal(auth, 'Bearer mock')
-      if (url.pathname.endsWith('/runs')) {
-        return Response.json({ workflow_runs: [{ status: 'completed', conclusion: 'success', updated_at: updated }] })
-      }
-      return Response.json({ state: 'active' })
-    }
+    workers: [{
+      config: {
+        name: 'maintenance-test',
+        compatibilityDate: '2026-08-06',
+        manifest: {
+          mainModule: 'worker.mjs',
+          modules: { 'worker.mjs': { type: 'esm', contents: bundle.outputFiles[0].text } }
+        },
+        env: {
+          MAINTENANCE_APP: { type: 'text', value: JSON.stringify(app) },
+          DB: { type: 'd1', id: 'DB' }
+        }
+      },
+      dev: { outboundService: { type: 'fetcher', handler: github } }
+    }]
   })
   t.after(() => mf.dispose())
   const run = async () => (await mf.dispatchFetch('https://local.invalid/')).json()
