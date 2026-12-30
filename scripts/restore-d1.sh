@@ -79,7 +79,12 @@ rebuild() {
   local db="$1"
   rm -f "$db"
   apply_schema "$db"
-  gunzip -c "$ARCHIVE" | sqlite3 -bail "$db"
+  # D1 exports contain individual INSERTs. Commit the restored rows together.
+  {
+    printf 'BEGIN;\n'
+    gunzip -c "$ARCHIVE" || exit 1
+    printf '\nCOMMIT;\n'
+  } | sqlite3 -bail "$db"
   # contentless-free FTS5 table: repopulate exactly like build-metadata.ts does.
   sqlite3 "$db" "INSERT INTO anime_metadata_fts(rowid, anilist_id, title, search_text)
                  SELECT anilist_id, anilist_id, title, search_text FROM anime_metadata;"
