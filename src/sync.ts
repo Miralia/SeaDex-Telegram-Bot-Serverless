@@ -35,7 +35,7 @@ const FEED_SORT = "-updated,id"
 const PROBE_FIELDS = ["id", "updated"] as const
 const torrentFields = ["url", "infoHash", "releaseGroup", "tracker", "isBest", "dualAudio", "groupedUrl", "tags", "files"] as const
 const SEADEX_REQUEST_TIMEOUT_MS = 20_000
-const SEADEX_MAX_ATTEMPTS = 4
+const SEADEX_MAX_ATTEMPTS = 2
 const SEADEX_RETRY_BASE_MS = 500
 
 function now(): string { return new Date().toISOString() }
@@ -177,6 +177,9 @@ type SyncState = {
   initial_sync?: InitialState
   sync_initialized?: { completedAt?: string }
   stats_dirty?: boolean
+  sync_failure?: { count: number; retryAt: number }
+  sync_heartbeat?: number
+  reconcile?: { collection: "entries" | "torrents"; page: number; next: number }
   entries_watermark?: Watermark
   torrents_watermark?: Watermark
   entries_probe?: string
@@ -190,7 +193,7 @@ async function loadTick(db: D1Database): Promise<{ state: SyncState; due: Outbox
     db.prepare(
       `SELECT name, value FROM sync_state WHERE name IN (
          'initial_sync', 'sync_initialized', 'stats_dirty', 'entries_watermark',
-         'torrents_watermark', 'entries_probe', 'torrents_probe')`
+         'torrents_watermark', 'entries_probe', 'torrents_probe', 'sync_failure', 'sync_heartbeat', 'reconcile')`
     ),
     db.prepare(
       `SELECT id, payload, attempts, max_attempts FROM notification_outbox
@@ -213,22 +216,29 @@ async function clearState(db: D1Database, name: string): Promise<void> {
   await db.prepare("DELETE FROM sync_state WHERE name = ?").bind(name).run()
 }
 
-async function page(
+async function requestPage(
   env: Env,
   collection: "entries" | "torrents",
   pageNumber: number,
-  fields?: readonly string[]
+  fields?: readonly string[],
+  filter?: string
 ): Promise<PocketBasePage> {
   const url = new URL(`${env.SEADEX_API_URL}/${collection}/records`)
   url.searchParams.set("perPage", String(PAGE_SIZE))
   url.searchParams.set("page", String(pageNumber))
   url.searchParams.set("sort", FEED_SORT)
   if (fields?.length) url.searchParams.set("fields", fields.join(","))
+  if (filter) url.searchParams.set("filter", filter)
   let lastError: unknown = null
   for (let attempt = 0; attempt < SEADEX_MAX_ATTEMPTS; attempt += 1) {
     try {
       const response = await fetch(url, { signal: AbortSignal.timeout(SEADEX_REQUEST_TIMEOUT_MS) })
-      if (response.ok) return await response.json<PocketBasePage>()
+      if (response.ok) {
+        const result = await response.json<PocketBasePage>()
+        if (!result) throw new Error("Missing SeaDex response")
+        return result
+      }
+      await response.body?.cancel()
       const error = new Error(`SeaDex ${collection} fetch failed: ${response.status}`)
       const retryable = response.status === 429 || response.status >= 500
       if (!retryable || attempt === SEADEX_MAX_ATTEMPTS - 1) {
@@ -250,6 +260,30 @@ async function page(
     }
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError))
+}
+
+async function page(
+  env: Env,
+  collection: "entries" | "torrents",
+  pageNumber: number,
+  fields?: readonly string[],
+  filter?: string
+): Promise<PocketBasePage> {
+  const result = await requestPage(env, collection, pageNumber, fields, filter)
+  if (!Number.isSafeInteger(result.totalPages) || result.totalPages < 0 || !Array.isArray(result.items)
+    || (!filter && !result.items.length) || (result.items.length && result.totalPages < pageNumber)) {
+    throw new Error(`Invalid SeaDex ${collection} page ${pageNumber}`)
+  }
+  for (const item of result.items) {
+    if (typeof item?.id !== "string" || !item.id || typeof item.updated !== "string"
+      || !Number.isFinite(Date.parse(item.updated.replace(" ", "T")))
+      || (!fields && collection === "entries" && !Array.isArray(item.trs))
+      || (!fields && collection === "torrents" && (!Array.isArray(item.files) || !Array.isArray(item.tags)
+        || typeof item.isBest !== "boolean"))) {
+      throw new Error(`Invalid SeaDex ${collection} record`)
+    }
+  }
+  return result
 }
 
 function entryFromApi(record: Record<string, unknown>): SeaDexEntry {
@@ -338,10 +372,10 @@ export function entryUpsert(db: D1Database, record: Record<string, unknown>): D1
   return db.prepare(`INSERT INTO entries(id, alid, incomplete, notes, comparison, trs, theoretical_best, created, updated)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET alid=excluded.alid, incomplete=excluded.incomplete,
     notes=excluded.notes, comparison=excluded.comparison, trs=excluded.trs, theoretical_best=excluded.theoretical_best, created=excluded.created, updated=excluded.updated
-    WHERE entries.alid IS NOT excluded.alid OR entries.incomplete IS NOT excluded.incomplete
+    WHERE julianday(entries.updated) <= julianday(excluded.updated) AND (entries.alid IS NOT excluded.alid OR entries.incomplete IS NOT excluded.incomplete
       OR entries.notes IS NOT excluded.notes OR entries.comparison IS NOT excluded.comparison
       OR entries.trs IS NOT excluded.trs OR entries.theoretical_best IS NOT excluded.theoretical_best
-      OR entries.created IS NOT excluded.created OR entries.updated IS NOT excluded.updated`)
+      OR entries.created IS NOT excluded.created OR entries.updated IS NOT excluded.updated)`)
     .bind(entry.id, entry.alid, Number(entry.incomplete), entry.notes, entry.comparison, JSON.stringify(entry.trs), entry.theoreticalBest, entry.created, entry.updated)
 }
 
@@ -351,12 +385,12 @@ export function torrentUpsert(db: D1Database, record: Record<string, unknown>): 
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET url=excluded.url, info_hash=excluded.info_hash,
     release_group=excluded.release_group, tracker=excluded.tracker, is_best=excluded.is_best, dual_audio=excluded.dual_audio,
     grouped_url=excluded.grouped_url, tags=excluded.tags, files=excluded.files, created=excluded.created, updated=excluded.updated
-    WHERE torrents.url IS NOT excluded.url OR torrents.info_hash IS NOT excluded.info_hash
+    WHERE julianday(torrents.updated) <= julianday(excluded.updated) AND (torrents.url IS NOT excluded.url OR torrents.info_hash IS NOT excluded.info_hash
       OR torrents.release_group IS NOT excluded.release_group OR torrents.tracker IS NOT excluded.tracker
       OR torrents.is_best IS NOT excluded.is_best OR torrents.dual_audio IS NOT excluded.dual_audio
       OR torrents.grouped_url IS NOT excluded.grouped_url OR torrents.tags IS NOT excluded.tags
       OR torrents.files IS NOT excluded.files OR torrents.created IS NOT excluded.created
-      OR torrents.updated IS NOT excluded.updated`)
+      OR torrents.updated IS NOT excluded.updated)`)
     .bind(torrent.id, torrent.url, torrent.infoHash, torrent.releaseGroup, torrent.tracker, Number(torrent.isBest), Number(torrent.dualAudio), torrent.groupedUrl, JSON.stringify(torrent.tags), JSON.stringify(torrent.files), torrent.created, torrent.updated)
 }
 
@@ -573,48 +607,56 @@ async function changedPages(
   env: Env,
   collection: "entries" | "torrents",
   watermark: Watermark | null,
-  previousProbe: string | undefined,
-  force = false,
-  relatedTorrentIds: Set<string> = new Set()
+  previousProbe: string | undefined
 ): Promise<{ records: Record<string, unknown>[]; probe: string; probeChanged: boolean }> {
   const records: Record<string, unknown>[] = []
   const seen = new Set<string>()
-  const foundRelated = new Set<string>()
   // A steady-state tick only needs to know whether the head of the feed moved.
   // Reading the full head cost ~270 KB of upstream traffic per tick, so probe
   // with `fields=id,updated` and only download the records once the probe moves.
   const probePage = await page(env, collection, 1, PROBE_FIELDS)
   const probe = probeHash(probePage.items)
   const probeChanged = previousProbe !== probe
-  if (!force && watermark && !probeChanged) return { records, probe, probeChanged }
-  const includeKnownFrontier = force || probeChanged
+  if (watermark && !probeChanged) return { records, probe, probeChanged }
 
   let pageNumber = 1
   while (true) {
     const result = await page(env, collection, pageNumber)
-    const changed = updatedRecords(result.items, watermark, includeKnownFrontier)
-    const related = collection === "entries" && force && relatedTorrentIds.size
-      ? result.items.filter((item) => {
-          const ids = Array.isArray(item.trs) ? item.trs : []
-          const matches = ids.filter((id): id is string => typeof id === "string" && relatedTorrentIds.has(id))
-          for (const id of matches) foundRelated.add(id)
-          return matches.length > 0
-        })
-      : []
-    for (const record of [...changed, ...related]) {
+    const changed = updatedRecords(result.items, watermark, probeChanged)
+    for (const record of changed) {
       const id = String(record.id ?? "")
       if (!seen.has(id)) {
         seen.add(id)
         records.push(record)
       }
     }
-    const reachedKnownHistory = pageNumber >= result.totalPages ||
-      (!force && changed.length !== result.items.length) ||
-      (force && relatedTorrentIds.size > 0 && foundRelated.size === relatedTorrentIds.size)
-    if (reachedKnownHistory) break
+    if (pageNumber >= result.totalPages || changed.length !== result.items.length) break
     pageNumber += 1
   }
   return { records, probe, probeChanged }
+}
+
+// PocketBase stores trs as JSON. Its substring filter narrows the result;
+// only exact array members are eligible. Never advance the main feed cursor
+// with data fetched after the probe or through a filtered query.
+async function relatedEntries(env: Env, ids: string[], watermark: Watermark | null) {
+  const entries = new Map<string, Record<string, unknown>>()
+  if (!watermark) return entries
+  for (let offset = 0; offset < ids.length; offset += 20) {
+    const chunk = ids.slice(offset, offset + 20)
+    const filter = chunk.map(id => `trs ~ ${JSON.stringify(id)}`).join(" || ")
+    for (let number = 1; ; number++) {
+      const result = await page(env, "entries", number, undefined, filter)
+      for (const item of result.items) {
+        const entry = entryFromApi(item)
+        if (compareUpdated(entry.updated, watermark.updated) <= 0 && entry.trs.some(id => chunk.includes(id))) {
+          entries.set(entry.id, item)
+        }
+      }
+      if (number >= result.totalPages) break
+    }
+  }
+  return entries
 }
 
 const D1_BATCH_STATEMENT_LIMIT = 90
@@ -684,7 +726,7 @@ async function incremental(env: Env, state: SyncState): Promise<void> {
   const started = Date.now()
   const entryWatermark = state.entries_watermark ?? null
   const torrentWatermark = state.torrents_watermark ?? null
-  let [entryFeed, torrentFeed] = await Promise.all([
+  const [entryFeed, torrentFeed] = await Promise.all([
     changedPages(env, "entries", entryWatermark, state.entries_probe),
     changedPages(env, "torrents", torrentWatermark, state.torrents_probe)
   ])
@@ -693,17 +735,13 @@ async function incremental(env: Env, state: SyncState): Promise<void> {
   for (const torrent of await getTorrents(env.DB, changedTorrentIds)) oldTorrents.set(torrent.id, torrent)
   for (const id of changedTorrentIds) if (!oldTorrents.has(id)) oldTorrents.set(id, null)
   const newTorrentIds = new Set(changedTorrentIds.filter((id) => !oldTorrents.get(id)))
-  // Scan entries when new torrents may precede their parent entry in the feed.
-  if (newTorrentIds.size) {
-    const relatedFeed = await changedPages(env, "entries", entryWatermark, state.entries_probe, true, newTorrentIds)
-    const records = new Map<string, Record<string, unknown>>()
-    for (const record of [...entryFeed.records, ...relatedFeed.records]) {
-      const id = String(record.id ?? "")
-      if (id) records.set(id, record)
-    }
-    entryFeed = { ...relatedFeed, records: [...records.values()] }
+  const missingParents = new Set(newTorrentIds)
+  for (const record of entryFeed.records) {
+    for (const id of entryFromApi(record).trs) missingParents.delete(id)
   }
-  const entryRecords = entryFeed.records
+  const related = await relatedEntries(env, [...missingParents], entryWatermark)
+  for (const record of entryFeed.records) related.delete(String(record.id))
+  const entryRecords = [...entryFeed.records, ...related.values()]
   const torrentRecords = torrentFeed.records
   if (!entryRecords.length && !torrentRecords.length) {
     // Unchanged probes are already persisted; rewriting them every tick
@@ -887,7 +925,7 @@ async function incremental(env: Env, state: SyncState): Promise<void> {
   })
   if (statsChanged) dataGroups.unshift([stateUpsert(env.DB, "stats_dirty", true)])
   const stateStatements: D1PreparedStatement[] = []
-  if (entryNext && entryRecords.length) stateStatements.push(stateUpsert(env.DB, "entries_watermark", entryNext))
+  if (entryNext && entryFeed.records.length) stateStatements.push(stateUpsert(env.DB, "entries_watermark", entryNext))
   if (torrentNext && torrentRecords.length) stateStatements.push(stateUpsert(env.DB, "torrents_watermark", torrentNext))
   if (entryFeed.probeChanged) stateStatements.push(stateUpsert(env.DB, "entries_probe", entryFeed.probe))
   if (torrentFeed.probeChanged) stateStatements.push(stateUpsert(env.DB, "torrents_probe", torrentFeed.probe))
@@ -929,9 +967,7 @@ async function incremental(env: Env, state: SyncState): Promise<void> {
   })
 }
 
-export async function runSyncTick(env: Env): Promise<void> {
-  const { state, due } = await loadTick(env.DB)
-  for (const row of due) await deliverOutbox(env, row)
+async function syncFeed(env: Env, state: SyncState): Promise<void> {
   if (state.initial_sync) return initialPage(env, state.initial_sync)
   if (!state.sync_initialized) {
     const [entryPresent, torrentPresent] = await Promise.all([
@@ -952,4 +988,56 @@ export async function runSyncTick(env: Env): Promise<void> {
   }
   // incremental() refreshes stats only after a batch changes data. Avoid a full-table reconciliation on every tick.
   await incremental(env, state)
+}
+
+// Walk one historical page every hour. Newer rows must go through incremental()
+// so a race with a live edit cannot swallow a notification. Absence never deletes data.
+async function reconcilePage(env: Env, state: SyncState): Promise<void> {
+  const cursor = state.reconcile ?? { collection: "entries", page: 1 }
+  const { collection, page: pageNumber } = cursor
+  const watermark = collection === "entries" ? state.entries_watermark : state.torrents_watermark
+  if (!watermark) return
+  const result = await page(env, collection, pageNumber, undefined, `updated < ${JSON.stringify(watermark.updated)}`)
+  const upsert = collection === "entries" ? entryUpsert : torrentUpsert
+  const older = result.items.filter(row => compareUpdated(String(row.updated), watermark.updated) < 0)
+  const nextCollection = collection === "entries" ? "torrents" : "entries"
+  const next = {
+    collection: pageNumber < result.totalPages ? collection : nextCollection,
+    page: pageNumber < result.totalPages ? pageNumber + 1 : 1,
+    next: Date.now() + 3_600_000
+  }
+  // A completed pass also repairs any missed stats update after interruption.
+  const results = await env.DB.batch([
+    ...older.map(row => upsert(env.DB, row)), stateUpsert(env.DB, "reconcile", next)
+  ])
+  if (next.page === 1 || results.slice(0, -1).some(result => result.meta.changes > 0)) {
+    await saveState(env.DB, "stats_dirty", true)
+  }
+}
+
+export async function runSyncTick(env: Env): Promise<void> {
+  const { state, due } = await loadTick(env.DB)
+  for (const row of due) await deliverOutbox(env, row)
+  if (state.sync_failure && Date.now() < state.sync_failure.retryAt) return
+  try {
+    await syncFeed(env, state)
+  } catch (error) {
+    const count = (state.sync_failure?.count ?? 0) + 1
+    const retryAt = Date.now() + Math.min(15, 2 ** (count - 1)) * 60_000
+    await saveState(env.DB, "sync_failure", { count, retryAt })
+    throw error
+  }
+  if (state.sync_failure) await clearState(env.DB, "sync_failure")
+  if (!state.sync_heartbeat || Date.now() - state.sync_heartbeat >= 15 * 60_000) {
+    await saveState(env.DB, "sync_heartbeat", Date.now())
+  }
+  if (state.sync_initialized && !state.initial_sync && (!state.reconcile || state.reconcile.next <= Date.now())) {
+    try {
+      await reconcilePage(env, state)
+    } catch (error) {
+      const cursor = state.reconcile ?? { collection: "entries", page: 1 }
+      await saveState(env.DB, "reconcile", { ...cursor, next: Date.now() + 3_600_000 })
+      console.error("Historical reconciliation deferred", String(error))
+    }
+  }
 }

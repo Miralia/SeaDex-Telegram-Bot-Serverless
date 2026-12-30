@@ -1,4 +1,5 @@
 import test from 'node:test'
+import worker from '../src/worker.ts'
 import assert from 'node:assert/strict'
 import { runSyncTick, nextWatermark, updatedRecords } from '../src/sync.ts'
 import { fixture } from './fixture.mjs'
@@ -29,6 +30,9 @@ test('rolled back write leaves watermark retryable and produces exactly one noti
   await assert.rejects(runSyncTick(env), /offline/)
   assert.equal(sql.prepare('SELECT notes FROM entries').get().notes, null)
   sql.exec('DROP TRIGGER fail')
+  await runSyncTick(env)
+  assert.equal(sent.length, 0)
+  sql.exec("UPDATE sync_state SET value=json_set(value, '$.retryAt', 0) WHERE name='sync_failure'")
   await runSyncTick(env)
   await runSyncTick(env)
   assert.equal(sent.length, 1)
@@ -125,4 +129,49 @@ test('legacy dedupe keys are honored on a replayed source change', async t => {
   for (const row of before) sql.prepare('INSERT OR REPLACE INTO sync_state VALUES (?,?,?)').run(row.name, row.value, row.updated_at)
   await runSyncTick(env)
   assert.equal(sent.length, 1)
+})
+
+test('a malformed page preserves the watermark and backs off while outbox stays live', async t => {
+  const { env, sql, feeds, sent } = fixture(t)
+  const before = sql.prepare("SELECT value FROM sync_state WHERE name='entries_watermark'").get().value
+  feeds.entries = []
+  await assert.rejects(runSyncTick(env), /Invalid SeaDex/)
+  pendingPush(sql)
+  await runSyncTick(env)
+  assert.equal(sent.length, 1)
+  assert.equal(sql.prepare("SELECT value FROM sync_state WHERE name='entries_watermark'").get().value, before)
+})
+
+test('historical repairs are silent, ignore the current frontier and never delete', async t => {
+  const { env, sql, state, fetch, sent } = fixture(t)
+  state('reconcile', { collection: 'entries', page: 1, next: 0 })
+  fetch.mock.mockImplementationOnce(() => Response.json({ totalPages: 1, items: [
+    { id: 'old', updated: '2020-01-01 00:00:00.000Z', trs: [] },
+    { id: 'e', updated: '2026-02-01 00:00:00.000Z', trs: [], notes: 'future' }
+  ] }), 2)
+  await runSyncTick(env)
+  assert.equal(sql.prepare('SELECT count(*) n FROM entries').get().n, 2)
+  assert.equal(sql.prepare("SELECT notes FROM entries WHERE id='e'").get().notes, null)
+  assert.equal(sent.length, 0)
+})
+
+test('a missing parent uses one filtered query instead of walking all pages', async t => {
+  const { env, feeds, requests, sql } = fixture(t)
+  feeds.torrents.unshift({ id: 't2', isBest: false, tags: [], files: [], updated: '2026-01-02 00:00:00.000Z' })
+  await runSyncTick(env)
+  const queries = requests.filter(url => url.pathname.includes('/entries/'))
+  assert.equal(queries.length, 2)
+  assert.equal(queries[1].searchParams.get('filter'), 'trs ~ "t2"')
+  assert.equal(sql.prepare('SELECT torrent_count FROM stats').get().torrent_count, 2)
+})
+
+test('queue drops stale periodic work while retaining recovery ticks and legacy messages', async t => {
+  const { env, calls } = fixture(t)
+  let acks = 0
+  const messages = [Date.UTC(2020, 1, 1, 2, 1), Date.UTC(2020, 1, 1, 2, 15), undefined].map(scheduledAt => ({
+    body: { kind: 'sync_tick', scheduledAt }, ack() { acks++ }, retry: assert.fail
+  }))
+  await worker.queue({ messages }, env)
+  assert.equal(acks, 3)
+  assert.equal(calls.length, 2)
 })

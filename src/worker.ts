@@ -90,18 +90,17 @@ const worker: ExportedHandler<Env, SyncMessage> = {
       ).bind(cutoff).run()
       return
     }
-    console.log("SeaDex scheduled sync: enqueueing sync_tick")
-    await env.SYNC_QUEUE.send({ kind: "sync_tick" })
+    await env.SYNC_QUEUE.send({ kind: "sync_tick", scheduledAt: event.scheduledTime })
   },
 
   async queue(batch, env): Promise<void> {
-    console.log(`SeaDex sync queue: received ${batch.messages.length} message(s)`)
     for (const message of batch.messages) {
       try {
-        if (message.body.kind === "sync_tick") {
-          await runSyncTick(env)
-          console.log("SeaDex sync queue: sync_tick completed")
-        }
+        // An old periodic tick has no unique work. Initial-sync continuations
+        // and messages from older deployments have no scheduledAt and always run.
+        const scheduled = message.body.scheduledAt
+        const overdue = scheduled !== undefined && Date.now() - scheduled >= 120_000
+        if (!overdue || new Date(scheduled).getUTCMinutes() % 15 === 0) await runSyncTick(env)
         message.ack()
       } catch (error) {
         // Let Cloudflare Queue retry transient sync failures.

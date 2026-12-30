@@ -48,9 +48,11 @@ export function fixture(t) {
   const sent = []
   const requests = []
   const updated = '2026-01-01 00:00:00.000Z'
-  const feeds = { entries: [{ id: 'e', alID: 1, updated, trs: ['t'] }], torrents: [{ id: 't', updated, tracker: 'Nyaa', isBest: true }] }
+  const feeds = { entries: [{ id: 'e', alID: 1, updated, trs: ['t'] }], torrents: [{ id: 't', updated, tracker: 'Nyaa', isBest: true, files: [], tags: [] }] }
   const state = (key, value) => sql.prepare('INSERT OR REPLACE INTO sync_state VALUES (?, ?, ?)').run(key, JSON.stringify(value), updated)
   state('sync_initialized', {})
+  state('sync_heartbeat', Date.now())
+  state('reconcile', { collection: 'entries', page: 1, next: Date.now() + 3600000 })
   for (const [collection, items] of Object.entries(feeds)) {
     state(collection + '_watermark', { updated, ids: [items[0].id] })
     state(collection + '_probe', probeHash([{ id: items[0].id, updated }]))

@@ -58,7 +58,7 @@ export interface BotStats {
   updated: string | null
 }
 
-export type SyncMessage = { kind: "sync_tick" }
+export type SyncMessage = { kind: "sync_tick"; scheduledAt?: number }
 
 export interface TelegramMessage {
   message_id: number
