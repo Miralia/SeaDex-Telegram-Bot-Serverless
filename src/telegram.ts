@@ -38,7 +38,7 @@ export class TelegramApiError extends Error {
    * the post, so such failures are recorded instead of retried.
    */
   get deliveryUnknown(): boolean {
-    return TELEGRAM_SEND_METHODS.has(this.method) && (this.unconfirmed || this.status >= 500)
+    return TELEGRAM_SEND_METHODS.has(this.method) && (this.unconfirmed || this.status === 0 || this.status === 408 || this.status >= 500)
   }
 
   get permanent(): boolean {
@@ -150,13 +150,14 @@ async function telegramOnce(env: Env, method: string, body: Record<string, unkno
       signal: AbortSignal.timeout(timeout)
     })
   } catch (error) {
-    // Our own timeout aborts the wait, not the request: Telegram may still
-    // publish it, so the outcome is unknown rather than a failed delivery.
-    const aborted = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")
-    throw new TelegramApiError(method, 0, error instanceof Error ? error.message : String(error), undefined, aborted)
+    // A dropped connection can happen after Telegram has accepted the send.
+    throw new TelegramApiError(method, 0, error instanceof Error ? error.message : String(error), undefined, true)
   }
   const payload = await response.json<{ ok: boolean; description?: string; parameters?: { retry_after?: number } }>()
-    .catch(() => ({ ok: false, description: "invalid Telegram response", parameters: undefined }))
+    .catch(() => null)
+  if (typeof payload?.ok !== "boolean") {
+    throw new TelegramApiError(method, response.status, "invalid Telegram response", undefined, true)
+  }
   if (!response.ok || !payload.ok) {
     const error = new TelegramApiError(
       method,
@@ -194,7 +195,7 @@ async function telegram(env: Env, method: string, body: Record<string, unknown>)
       // Only a 429 proves a send was refused. Everything else may already be
       // published, and re-sending is what duplicates posts, so those failures
       // are surfaced for the outbox to record rather than retried here.
-      const canRetry = sends ? apiError.status === 429 : apiError.retryable
+      const canRetry = sends ? apiError.status === 429 && !apiError.deliveryUnknown : apiError.retryable
       if (!canRetry || attempt === TELEGRAM_MAX_ATTEMPTS - 1) throw apiError
       await sleep(retryDelay(attempt, apiError.retryAfter))
     }
@@ -334,7 +335,7 @@ export function buttons(metadata: AnimeMetadata, torrents: SeaDexTorrent[]): Tel
 }
 
 function isPhotoFallbackError(error: unknown): boolean {
-  return error instanceof TelegramApiError && error.status === 400
+  return error instanceof TelegramApiError && error.status === 400 && !error.deliveryUnknown
 }
 
 async function sendRichMessage(

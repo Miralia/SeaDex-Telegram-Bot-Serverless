@@ -194,7 +194,7 @@ async function loadTick(db: D1Database): Promise<{ state: SyncState; due: Outbox
     ),
     db.prepare(
       `SELECT id, payload, attempts, max_attempts FROM notification_outbox
-       WHERE sent_at IS NULL AND failed_at IS NULL AND available_at <= ? ORDER BY id LIMIT 20`
+       WHERE sent_at IS NULL AND failed_at IS NULL AND available_at <= ? ORDER BY id LIMIT 10`
     ).bind(now())
   ])
   const rows = snapshot.results as { name: string; value: string }[]
@@ -494,55 +494,45 @@ async function markOutboxFailed(env: Env, id: number, attempts: number, message:
   ).bind(attempts, message, now(), now(), id).run()
 }
 
-/**
- * Stop retrying a send whose outcome is unknown. Telegram may already have
- * published it, and re-sending is what produced duplicate posts, so the row is
- * closed and flagged instead of being claimed again.
- */
-async function markOutboxUnconfirmed(env: Env, id: number, attempts: number, message: string): Promise<void> {
-  console.warn("SeaDex notification delivery unconfirmed; not retrying", { id, attempts, error: message })
-  await markOutboxFailed(env, id, attempts, `unconfirmed: ${message}`)
-}
+async function deliverOutbox(env: Env, row: OutboxRow): Promise<void> {
+  // Fail closed before the external side effect. If execution stops at any
+  // point afterwards, only an explicit replay can publish this row again.
+  const attempts = row.attempts + 1
+  const claimed = await env.DB.prepare(
+    `UPDATE notification_outbox SET failed_at = ?, attempts = ?, last_error = 'unconfirmed: interrupted delivery'
+     WHERE id = ? AND attempts = ? AND available_at <= ? AND sent_at IS NULL AND failed_at IS NULL`
+  ).bind(now(), attempts, row.id, row.attempts, now()).run()
+  if (!claimed.meta.changes) return
 
-async function deliverOutbox(env: Env, id: number, payload: OutboxPayload, attempts = 0, maxAttempts = OUTBOX_MAX_ATTEMPTS): Promise<void> {
   try {
+    const payload = JSON.parse(row.payload) as OutboxPayload
+    if (!payload?.chatId || !payload.metadata || typeof payload.caption !== "string") {
+      throw new Error("invalid notification payload")
+    }
     await sendPush(env, payload.chatId, payload.metadata, payload.caption, payload.replyMarkup)
-    await env.DB.prepare("UPDATE notification_outbox SET sent_at = ?, available_at = ? WHERE id = ?")
-      .bind(now(), now(), id).run()
   } catch (error) {
-    const nextAttempts = attempts + 1
-    // An unconfirmed send is the duplicate-post hazard; never retry it.
-    if (error instanceof TelegramApiError && error.deliveryUnknown) {
-      await markOutboxUnconfirmed(env, id, nextAttempts, errorText(error))
+    const apiError = error instanceof TelegramApiError ? error : null
+    if (apiError?.status === 429 && !apiError.deliveryUnknown && attempts < row.max_attempts) {
+      const delay = Math.max(apiError.retryAfter ?? 0, Math.min(60 * 2 ** (attempts - 1), 900))
+      await env.DB.prepare(
+        "UPDATE notification_outbox SET failed_at = NULL, last_error = ?, available_at = ? WHERE id = ?"
+      ).bind(errorText(error), new Date(Date.now() + delay * 1000).toISOString(), row.id).run()
       return
     }
-    const permanent = error instanceof TelegramApiError && error.permanent
-    if (permanent || nextAttempts >= maxAttempts) {
-      await markOutboxFailed(env, id, nextAttempts, errorText(error))
-      console.error("SeaDex notification delivery permanently failed", { id, attempts: nextAttempts, error: errorText(error) })
-      return
-    }
-    const retryAt = new Date(Date.now() + Math.min(60_000 * 2 ** Math.max(0, nextAttempts - 1), 15 * 60_000)).toISOString()
-    await env.DB.prepare("UPDATE notification_outbox SET attempts = ?, last_error = ?, available_at = ? WHERE id = ?")
-      .bind(nextAttempts, errorText(error), retryAt, id).run()
-    console.error("SeaDex notification delivery failed; retained in outbox", { id, attempts: nextAttempts, error: errorText(error) })
+    const message = apiError?.deliveryUnknown ? `unconfirmed: ${errorText(error)}` : errorText(error)
+    await markOutboxFailed(env, row.id, attempts, message)
+    console.error("SeaDex notification delivery stopped", { id: row.id, attempts, message })
+    return
   }
+  // A write failure here must never be interpreted as a failed Telegram send.
+  await env.DB.prepare(
+    "UPDATE notification_outbox SET sent_at = ?, failed_at = NULL, last_error = NULL WHERE id = ?"
+  ).bind(now(), row.id).run()
 }
 
-async function retryNotificationOutbox(env: Env, results: OutboxRow[]): Promise<void> {
-  for (const row of results) {
-    try {
-      const payload = JSON.parse(row.payload) as OutboxPayload
-      if (!payload.chatId || !payload.metadata || typeof payload.caption !== "string") {
-        await markOutboxFailed(env, row.id, Number(row.attempts ?? 0) + 1, "invalid notification payload")
-        continue
-      }
-      await deliverOutbox(env, row.id, payload, Number(row.attempts ?? 0), Number(row.max_attempts ?? OUTBOX_MAX_ATTEMPTS))
-    } catch (error) {
-      console.error("Invalid SeaDex notification outbox payload", { id: row.id, error: String(error) })
-      await markOutboxFailed(env, row.id, Number(row.attempts ?? 0) + 1, errorText(error))
-    }
-  }
+async function notificationKey(serialized: string): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(serialized))
+  return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("")
 }
 
 async function prepareEntryNotifications(env: Env, oldEntry: SeaDexEntry | null, current: SeaDexEntry, changes: Record<string, unknown>, torrentFieldChanges: Record<string, Record<string, unknown>>, previousTorrents: SeaDexTorrent[], currentTorrents: SeaDexTorrent[]): Promise<PendingNotification[]> {
@@ -837,32 +827,29 @@ async function incremental(env: Env, state: SyncState): Promise<void> {
     auditStatements.set(`${diff.entityType}:${diff.entityId}`, syncDiffStatement(env.DB, syncRunId, diff))
   }
   const notificationStatements = new Map<string, D1PreparedStatement[]>()
-  const notificationKeys = new Set<string>()
-  for (const notification of notifications) {
-    const key = `${notification.payload.chatId}\n${notification.serialized}`
-    if (notificationKeys.has(key)) continue
-    notificationKeys.add(key)
-    const existing = await env.DB.prepare(
-      "SELECT id FROM notification_outbox WHERE dedupe_key = ? AND sent_at IS NULL AND failed_at IS NULL LIMIT 1"
-    ).bind(notification.serialized).first<{ id: number }>()
-    if (!existing) {
-      const statement = env.DB.prepare(
-        `INSERT OR IGNORE INTO notification_outbox(chat_id, payload, sync_run_id, dedupe_key,
-           attempts, max_attempts, available_at, created_at)
-         VALUES (?, ?, ?, ?, 0, ?, ?, ?)`
-      ).bind(notification.payload.chatId, notification.serialized, syncRunId, notification.serialized, OUTBOX_MAX_ATTEMPTS, now(), now())
-      const entryId = notification.payload.entryId
-      const statements = notificationStatements.get(entryId) ?? []
-      statements.push(statement)
-      notificationStatements.set(entryId, statements)
-    }
+  for (const { payload, serialized } of notifications) {
+    // Legacy keys contained the entire payload. Keep honoring previously sent
+    // rows, and let the unique index arbitrate concurrent inserts of new keys.
+    const key = await notificationKey(serialized)
+    const statement = env.DB.prepare(
+      `INSERT OR IGNORE INTO notification_outbox(chat_id, payload, sync_run_id, dedupe_key,
+         attempts, max_attempts, available_at, created_at)
+       SELECT ?, ?, ?, ?, 0, ?, ?, ?
+       WHERE NOT EXISTS (SELECT 1 FROM notification_outbox WHERE dedupe_key = ?)`
+    ).bind(payload.chatId, serialized, syncRunId, key, OUTBOX_MAX_ATTEMPTS, now(), now(), serialized)
+    const statements = notificationStatements.get(payload.entryId) ?? []
+    statements.push(statement)
+    notificationStatements.set(payload.entryId, statements)
   }
   const dataGroups: D1PreparedStatement[][] = []
   const consumedAudit = new Set<string>()
   const consumedNotifications = new Set<string>()
   // Keep each source row with its audit and outbox statements across batch boundaries.
-  for (const record of entryRecords) {
-    const id = String(record.id ?? "")
+  const recordsById = new Map(entryRecords.map(record => [String(record.id), record]))
+  for (const { current } of ordered) {
+    const id = current.id
+    const record = recordsById.get(id)
+    if (!record) continue
     const group = [entryUpsert(env.DB, record)]
     const auditKey = `entry:${id}`
     const audit = auditStatements.get(auditKey)
@@ -913,11 +900,12 @@ async function incremental(env: Env, state: SyncState): Promise<void> {
     throw error
   }
   try {
-    for (const notification of notifications) {
-      const row = await env.DB.prepare(
-        "SELECT id, attempts, max_attempts FROM notification_outbox WHERE dedupe_key = ? AND sent_at IS NULL AND failed_at IS NULL ORDER BY id LIMIT 1"
-      ).bind(notification.serialized).first<{ id: number; attempts: number; max_attempts: number }>()
-      if (row) await deliverOutbox(env, row.id, notification.payload, Number(row.attempts ?? 0), Number(row.max_attempts ?? OUTBOX_MAX_ATTEMPTS))
+    if (notifications.length) {
+      const { results } = await env.DB.prepare(
+        `SELECT id, payload, attempts, max_attempts FROM notification_outbox
+         WHERE sync_run_id = ? AND sent_at IS NULL AND failed_at IS NULL ORDER BY id LIMIT 10`
+      ).bind(syncRunId).all<OutboxRow>()
+      for (const row of results) await deliverOutbox(env, row)
     }
     if (statsChanged) {
       await refreshStats(env.DB)
@@ -936,14 +924,14 @@ async function incremental(env: Env, state: SyncState): Promise<void> {
   console.log("SeaDex incremental sync", {
     entries: entryRecords.length,
     torrents: torrentRecords.length,
-    notifications: pending.size,
+    notifications: notifications.length,
     durationMs: Date.now() - started
   })
 }
 
 export async function runSyncTick(env: Env): Promise<void> {
   const { state, due } = await loadTick(env.DB)
-  await retryNotificationOutbox(env, due)
+  for (const row of due) await deliverOutbox(env, row)
   if (state.initial_sync) return initialPage(env, state.initial_sync)
   if (!state.sync_initialized) {
     const [entryPresent, torrentPresent] = await Promise.all([

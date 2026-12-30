@@ -74,3 +74,55 @@ test('skip aggregate scans for text edits, refresh when membership changes', asy
   await runSyncTick(env)
   assert.equal(sql.prepare('SELECT incomplete_count FROM stats').get().incomplete_count, 1)
 })
+
+function pendingPush(sql) {
+  const data = JSON.stringify({ chatId: '123', metadata: { title: 'Bocchi' }, caption: 'news' })
+  sql.prepare("INSERT INTO notification_outbox(chat_id, payload, available_at, created_at) VALUES ('123', ?, '2000', '2000')").run(data)
+}
+
+test('a crash after publishing cannot cause a second send', async t => {
+  const { env, sql, sent } = fixture(t)
+  pendingPush(sql)
+  sql.exec("CREATE TRIGGER fail BEFORE UPDATE OF sent_at ON notification_outbox BEGIN SELECT RAISE(ABORT, 'offline'); END")
+  await assert.rejects(runSyncTick(env), /offline/)
+  sql.exec('DROP TRIGGER fail')
+  await runSyncTick(env)
+  assert.equal(sent.length, 1)
+  assert.match(sql.prepare('SELECT last_error FROM notification_outbox').get().last_error, /^unconfirmed/)
+})
+
+test('concurrent consumers cannot claim the same outbox row', async t => {
+  const { env, sql, sent } = fixture(t)
+  pendingPush(sql)
+  await Promise.all([runSyncTick(env), runSyncTick(env)])
+  assert.equal(sent.length, 1)
+})
+
+for (const [name, failure] of [
+  ['lost connection', () => { throw new TypeError('connection reset') }],
+  ['unreadable reply', () => new Response('<html>', { status: 400 })],
+  ['upstream timeout', () => Response.json({ ok: false }, { status: 504 })]
+]) {
+  test(name + ' closes an uncertain delivery until manual replay', async t => {
+    const { env, sql, sent, fetch } = fixture(t)
+    pendingPush(sql)
+    fetch.mock.mockImplementationOnce(failure)
+    await runSyncTick(env)
+    assert.match(sql.prepare('SELECT last_error FROM notification_outbox').get().last_error, /^unconfirmed/)
+    await runSyncTick(env)
+    assert.equal(sent.length, 0)
+  })
+}
+
+test('legacy dedupe keys are honored on a replayed source change', async t => {
+  const { env, sql, feeds, sent } = fixture(t)
+  const before = sql.prepare('SELECT * FROM sync_state').all()
+  feeds.entries[0].notes = 'Note'
+  feeds.entries[0].updated = '2026-01-02 00:00:00.000Z'
+  await runSyncTick(env)
+  assert.equal(sql.prepare('SELECT length(dedupe_key) n FROM notification_outbox').get().n, 64)
+  sql.exec('UPDATE notification_outbox SET dedupe_key=payload; UPDATE entries SET notes=NULL')
+  for (const row of before) sql.prepare('INSERT OR REPLACE INTO sync_state VALUES (?,?,?)').run(row.name, row.value, row.updated_at)
+  await runSyncTick(env)
+  assert.equal(sent.length, 1)
+})
