@@ -5,6 +5,7 @@
   "license": "0BSD",
   "type": "module",
   "scripts": {
+    "test": "node --import tsx --test tests/*.test.mjs",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "deploy:telegram": "./scripts/deploy-telegram.sh",
