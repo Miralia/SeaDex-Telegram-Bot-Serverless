@@ -62,3 +62,15 @@ jobs:
           bash scripts/prepare-wrangler-config.sh .wrangler/seadex-wrangler.toml
           bash scripts/migrate-d1.sh --remote --config .wrangler/seadex-wrangler.toml
       - run: npm run deploy:telegram
+      - name: Verify the production sync heartbeat
+        shell: bash
+        run: |
+          # A new database needs its first minute tick. Daily jobs can recover independently.
+          for attempt in {1..12}; do
+            if curl -s --max-time 10 "${WORKER_URL%/}/health/ready" | jq -e 'select(.sync == true) | {sync, jobs}'; then
+              exit 0
+            fi
+            if (( attempt < 12 )); then sleep 15; fi
+          done
+          echo "::error::Production did not report a fresh sync heartbeat"
+          exit 1

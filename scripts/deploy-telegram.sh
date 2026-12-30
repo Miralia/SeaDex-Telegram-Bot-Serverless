@@ -55,13 +55,15 @@ npx wrangler deploy \
   --message "$DEPLOY_MESSAGE"
 npx wrangler triggers deploy --config "$WRANGLER_CONFIG"
 
-curl --fail-with-body --silent --show-error --max-time 30 \
+curl --fail --silent --show-error --max-time 30 \
   -X POST "https://api.telegram.org/bot${BOT_TOKEN}/setWebhook" \
   --data-urlencode "url=${WEBHOOK_URL}" \
   --data-urlencode "secret_token=${WEBHOOK_SECRET}" \
-  --data-urlencode 'allowed_updates=["message","guest_message","inline_query","chosen_inline_result","callback_query"]'
-printf '\n'
+  --data-urlencode 'allowed_updates=["message","guest_message","inline_query","chosen_inline_result","callback_query"]' >/dev/null
 
-curl --fail-with-body --silent --show-error --max-time 30 \
-  "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo"
-printf '\n'
+curl --fail --silent --show-error --max-time 30 --retry 2 \
+  "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo" | WEBHOOK_URL="$WEBHOOK_URL" node -e '
+  const { ok, result } = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
+  if (!ok || result?.url !== process.env.WEBHOOK_URL) throw new Error("Telegram webhook URL mismatch")
+  console.log("Telegram webhook verified, pending updates:", result.pending_update_count)
+'
