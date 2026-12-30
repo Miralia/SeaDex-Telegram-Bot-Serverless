@@ -28,7 +28,7 @@ set -euo pipefail
 # Deterministic glob order for schema/0*.sql.
 export LC_ALL=C
 
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 cd -- "$PROJECT_DIR"
 
@@ -107,7 +107,7 @@ the current bookmark:
   npx wrangler d1 time-travel info seadex
   npx wrangler d1 time-travel restore seadex --bookmark=<bookmark>
 
-Use this script only when the backup predates the 30 day Time Travel window.
+Use this script only when the backup predates the Time Travel retention window.
 EOF
     exit 2
   fi

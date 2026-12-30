@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 TEMPLATE="$PROJECT_DIR/wrangler.toml"
 OUTPUT="${1:-}"
@@ -24,6 +24,7 @@ fi
 mkdir -p "$(dirname -- "$OUTPUT")"
 sed \
   -e "s#^main = \"src/worker.ts\"#main = \"$PROJECT_DIR/src/worker.ts\"#" \
+  -e "s#^migrations_dir = \"schema\"#migrations_dir = \"$PROJECT_DIR/schema\"#" \
   -e "s/REPLACE_WITH_D1_DATABASE_ID/$D1_DATABASE_ID/g" \
   "$TEMPLATE" > "$OUTPUT"
 chmod 600 "$OUTPUT"

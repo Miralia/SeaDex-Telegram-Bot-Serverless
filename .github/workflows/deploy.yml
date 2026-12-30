@@ -1,20 +1,44 @@
 name: Deploy Worker
 
 on:
+  pull_request:
   push:
     branches:
       - main
   workflow_dispatch:
 
 concurrency:
-  group: production-deploy
+  group: deploy-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: |
+          command -v sqlite3 >/dev/null || sudo apt-get install -y sqlite3
+          npm test
+      - name: Check migrations on a fresh and an up-to-date database
+        run: |
+          bash scripts/migrate-d1.sh --local
+          bash scripts/migrate-d1.sh --local
+      - run: npx wrangler deploy --dry-run
+
   deploy:
+    needs: check
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     environment: production
     env:
@@ -27,20 +51,14 @@ jobs:
       WORKER_URL: ${{ secrets.WORKER_URL }}
       DEPLOY_MESSAGE: "production deployment ${{ github.sha }}"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: npm run typecheck
-      - name: Apply database performance migration
-        env:
-          CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+      - name: Apply pending D1 migrations
         run: |
-          bash scripts/prepare-wrangler-config.sh "$GITHUB_WORKSPACE/.wrangler/seadex-wrangler.toml"
-          npx wrangler d1 execute seadex \
-            --config "$GITHUB_WORKSPACE/.wrangler/seadex-wrangler.toml" \
-            --remote \
-            --file schema/0010_entry_torrents.sql
+          bash scripts/prepare-wrangler-config.sh .wrangler/seadex-wrangler.toml
+          bash scripts/migrate-d1.sh --remote --config .wrangler/seadex-wrangler.toml
       - run: npm run deploy:telegram

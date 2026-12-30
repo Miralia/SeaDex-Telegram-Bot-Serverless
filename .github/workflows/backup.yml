@@ -1,8 +1,6 @@
 name: Backup D1
 
-# Time Travel already covers the last 30 days inside Cloudflare. This workflow
-# keeps an offline copy that also survives losing the database, the account or
-# the 30 day window, and proves on every run that the copy restores.
+# Restore and verify a portable copy independently of D1 Time Travel.
 
 on:
   schedule:
@@ -32,8 +30,8 @@ jobs:
       TELEGRAM_BACKUP_CHAT: ${{ vars.BACKUP_TELEGRAM_CHAT }}
       R2_BACKUP_BUCKET: ${{ vars.BACKUP_R2_BUCKET }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
@@ -47,7 +45,7 @@ jobs:
           }
           ./scripts/backup-d1.sh backups
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: d1-backup-${{ github.run_number }}
           path: |

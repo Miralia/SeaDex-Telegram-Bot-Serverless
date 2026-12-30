@@ -24,7 +24,7 @@ notification that had not been delivered yet.
 
 ## Layer 1 — Time Travel (already on)
 
-D1 keeps minute-granularity history for the **last 30 days** at no cost. This is
+D1 keeps minute-granularity history for **7 days on Free or 30 days on Paid**. This is
 the first tool to reach for and it needs no setup.
 
 ```sh
@@ -45,13 +45,13 @@ Notes:
 - `d1 export` already records the bookmark of the data it dumped, and
   `scripts/backup-d1.sh` stores it in the manifest next to every archive.
 - Time Travel does not survive losing the account, and it forgets anything
-  older than 30 days. That is what layer 2 is for.
+  outside the plan retention window. That is what layer 2 is for.
 
 ## Layer 2 — Periodic logical backups
 
 `.github/workflows/backup.yml` runs daily at 02:23 UTC, exports the
 source-of-truth tables, then **rebuilds the dump in a throwaway SQLite database
-and compares row counts with the manifest** before publishing it. A backup that
+and compares all 11 source counts with the manifest** before publishing it. Verification requires Node.js 24, sqlite3 and the adjacent manifest. It checks SHA-256, SQLite integrity, foreign keys, FTS content and entry-to-torrent links. A backup that
 cannot be restored fails the workflow.
 
 ```sh
@@ -113,7 +113,7 @@ FTS index. `scripts/restore-d1.sh` does exactly that.
 
 If every copy is gone, the database can be rebuilt without backups:
 
-1. Apply `schema/0001` … `schema/0010` to a fresh D1 database.
+1. Run `bash scripts/migrate-d1.sh --remote --config .wrangler/seadex-wrangler.toml` with the generated production config. This uses Wrangler migrations, including the baseline for an empty database.
 2. Clear `sync_state` and let the queue run: `runSyncTick` starts a full sync
    from the SeaDex API and rebuilds `entries`, `torrents`, `entry_torrents` and
    `stats`. At one page per tick it takes a few hours.
@@ -126,14 +126,14 @@ Only `sync_runs`, `sync_diffs` and undelivered outbox rows are unrecoverable.
 ## Runbook
 
 **A bad `UPDATE`/`DELETE`, or a migration that dropped data**
-→ Time Travel, within 30 days. Capture the current bookmark first.
+→ Time Travel, within the plan retention window. Capture the current bookmark first.
 
 **A bug wrote wrong rows and the sync keeps re-adding them**
 → Stop the source of writes (`wrangler triggers deploy` with an empty cron, or
 pause the queue consumer), then Time Travel, then fix the code.
 
 **The database is corrupted or deleted**
-→ Create a fresh D1 database, then either
+→ Create a fresh D1 database and run the migrations, then either
 `./scripts/restore-d1.sh --remote --wipe --confirm backups/<archive>.sql.gz`
 or replay the sync (layer 3). Remember to update the D1 UUID in the
 `production` environment secret.
@@ -151,8 +151,8 @@ row counts against the manifest. The daily workflow runs the same check.
 - The export is **not one cross-table transaction**. A write landing between two
   table exports can leave the dump slightly inconsistent. Backups run at 02:23
   UTC, when the sync writes ~100 rows/day, and Time Travel covers the rest.
-- The manifest row counts cover the source tables; `entry_torrents` and
-  `anime_metadata_fts` are compared as derived values during `--verify`.
+- The manifest covers all source tables. Verification compares the derived
+  `entry_torrents` and `anime_metadata_fts` content against their sources.
 - `restore-d1.sh --remote` wipes production before loading. Prefer Time Travel.
 - The metadata build state (`.metadata-state.json`) lives in the Actions cache
   and expires after 7 idle days. Losing it only forces a slower metadata

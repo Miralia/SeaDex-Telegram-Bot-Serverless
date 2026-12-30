@@ -12,6 +12,7 @@ crons = ["* * * * *", "17 * * * *"]
 [[d1_databases]]
 binding = "DB"
 database_name = "seadex"
+migrations_dir = "schema"
 database_id = "REPLACE_WITH_D1_DATABASE_ID"
 
 [[queues.producers]]
