@@ -34,6 +34,20 @@ export async function getMetadata(db: D1Database, anilistId: number): Promise<An
   return row ? asMetadata(row) : null
 }
 
+export async function getMetadataByIds(db: D1Database, ids: number[]): Promise<Map<number, AnimeMetadata>> {
+  const unique = [...new Set(ids)]
+  const metadata = new Map<number, AnimeMetadata>()
+  for (let offset = 0; offset < unique.length; offset += 100) {
+    const chunk = unique.slice(offset, offset + 100)
+    const { results } = await db.prepare(
+      `SELECT anilist_id, title, picture_url, thumbnail_url, type, season_year FROM anime_metadata
+       WHERE anilist_id IN (${chunk.map(() => "?").join(", ")})`
+    ).bind(...chunk).all<MetadataRow>()
+    for (const row of results) metadata.set(row.anilist_id, asMetadata(row))
+  }
+  return metadata
+}
+
 export async function searchMetadata(db: D1Database, query: string, limit = 10): Promise<AnimeMetadata[]> {
   const ftsQuery = toFtsQuery(query)
   if (!ftsQuery) return []

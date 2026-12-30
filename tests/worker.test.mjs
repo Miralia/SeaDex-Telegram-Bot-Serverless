@@ -201,3 +201,21 @@ test('a lost reply to a user command cannot create a second error message', asyn
   assert.equal(sent.length, 0)
   assert.equal(fetch.mock.callCount(), 1)
 })
+
+test('a burst across pages batches metadata and drains the outbox in order', async t => {
+  const { env, sql, feeds, calls, sent } = fixture(t)
+  const added = Array.from({ length: 105 }, (_, i) => ({
+    id: 'n' + String(i).padStart(3, '0'), alID: i + 2, updated: '2026-02-01 00:00:00.000Z', trs: []
+  }))
+  feeds.entries.unshift(...added)
+  await runSyncTick(env)
+  assert.equal(calls.flat().filter(query => query.includes('FROM anime_metadata\n')).length, 2)
+  assert.equal(sent.length, 10)
+  assert.equal(sql.prepare('SELECT count(*) n FROM notification_outbox').get().n, 105)
+  assert.equal(sql.prepare('SELECT entry_count FROM stats').get().entry_count, 106)
+  for (let i = 0; i < 11; i++) await runSyncTick(env)
+  assert.equal(sent.length, 105)
+  assert.equal(new Set(sent.map(message => message.text)).size, 105)
+  assert.match(sent[0].text, /Anime.*2/)
+  assert.match(sent.at(-1).text, /Anime.*106/)
+})

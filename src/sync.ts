@@ -1,6 +1,6 @@
 import { buildUpdateNotification } from "./notifications"
 import { createSyncRun, failSyncRun, finishSyncRun, newSyncRunId, syncDiffStatement, type SyncDiffInput } from "./audit"
-import { findEntriesByIds, findEntriesByTorrentIds, getMetadata, getTorrents } from "./repository"
+import { findEntriesByIds, findEntriesByTorrentIds, getMetadataByIds, getTorrents } from "./repository"
 import { buttons, sendPush, TelegramApiError } from "./telegram"
 import type { AnimeMetadata, BotStats, Env, SeaDexEntry, SeaDexTorrent } from "./types"
 
@@ -113,7 +113,7 @@ export function calculateStats(entries: StatsEntryRow[], torrents: StatsTorrentR
 
 /** Refresh the cached /stats row. */
 export async function refreshStats(db: D1Database): Promise<void> {
-  const [entryAggregate, torrentAggregate, metadataRow] = await Promise.all([
+  const [entriesResult, torrentsResult, metadataResult] = await db.batch([
     db.prepare(
       `SELECT
          COUNT(*) AS entry_count,
@@ -131,16 +131,19 @@ export async function refreshStats(db: D1Database): Promise<void> {
            WHERE et.entry_id = e.id AND t.is_best = 0
          ) THEN 1 ELSE 0 END), 0) AS alt_entry_count
        FROM entries e`
-    ).first<EntryStatsAggregate>(),
+    ),
     db.prepare(
       `SELECT
          COUNT(*) AS torrent_count,
          COALESCE(SUM(CASE WHEN tracker = 'Nyaa' THEN 1 ELSE 0 END), 0) AS nyaa_torrent_count,
          COALESCE(SUM(CASE WHEN tracker IS NOT NULL AND tracker != 'Nyaa' THEN 1 ELSE 0 END), 0) AS pt_torrent_count
        FROM torrents`
-    ).first<TorrentStatsAggregate>(),
-    db.prepare("SELECT raw_record_count FROM metadata_stats WHERE id = 1").first<{ raw_record_count: number }>()
+    ),
+    db.prepare("SELECT raw_record_count FROM metadata_stats WHERE id = 1")
   ])
+  const entryAggregate = entriesResult.results[0] as EntryStatsAggregate | undefined
+  const torrentAggregate = torrentsResult.results[0] as TorrentStatsAggregate | undefined
+  const metadataRow = metadataResult.results[0] as { raw_record_count: number } | undefined
   let metadata = Number(metadataRow?.raw_record_count ?? 0)
   if (!metadata) {
     const fallback = await db.prepare("SELECT count(*) AS count FROM anime_metadata").first<{ count: number }>()
@@ -569,12 +572,13 @@ async function notificationKey(serialized: string): Promise<string> {
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("")
 }
 
-async function prepareEntryNotifications(env: Env, oldEntry: SeaDexEntry | null, current: SeaDexEntry, changes: Record<string, unknown>, torrentFieldChanges: Record<string, Record<string, unknown>>, previousTorrents: SeaDexTorrent[], currentTorrents: SeaDexTorrent[]): Promise<PendingNotification[]> {
-  if (!current.alid || !env.TELEGRAM_PUSH_IDS) return []
-  // Frontier records revisit unchanged entries; skip the metadata lookup
-  // when neither the entry nor its torrents changed.
-  if (oldEntry && !Object.keys(changes).length && !Object.keys(torrentFieldChanges).length) return []
-  const metadata = await getMetadata(env.DB, current.alid) ?? {
+function prepareEntryNotifications(
+  env: Env, item: PendingEntry, catalog: Map<number, AnimeMetadata>,
+  previousTorrents: SeaDexTorrent[], currentTorrents: SeaDexTorrent[]
+): PendingNotification[] {
+  const { current, old: oldEntry, changes, torrentChanges: torrentFieldChanges } = item
+  if (!current.alid) return []
+  const metadata = catalog.get(current.alid) ?? {
     anilistId: current.alid,
     title: `Anime (${current.alid})`,
     picture: null,
@@ -823,29 +827,29 @@ async function incremental(env: Env, state: SyncState): Promise<void> {
   const notifications: PendingNotification[] = []
   const auditDiffs: SyncDiffInput[] = []
   const ordered = [...pending.values()].sort((left, right) => compareUpdated(left.current.updated, right.current.updated) || left.current.id.localeCompare(right.current.id))
-  const notificationTorrentIds = [...new Set(ordered.flatMap((item) => [
+  const candidates = env.TELEGRAM_PUSH_IDS ? ordered.filter(item => item.current.alid && (
+    !item.old || Object.keys(item.changes).length || Object.keys(item.torrentChanges).length
+  )) : []
+  const notificationTorrentIds = [...new Set(candidates.flatMap((item) => [
     ...(item.old?.trs ?? item.current.trs),
     ...item.current.trs
   ]))]
   const unchangedTorrentIds = notificationTorrentIds.filter((id) => !oldTorrents.has(id))
-  const persistedTorrents = [
-    ...[...oldTorrents.values()].filter((torrent): torrent is SeaDexTorrent => Boolean(torrent)),
-    ...await getTorrents(env.DB, unchangedTorrentIds)
-  ]
-  const beforeById = new Map(
-    [...oldTorrents.entries()].filter((entry): entry is [string, SeaDexTorrent] => Boolean(entry[1]))
-  )
-  const persistedById = new Map(persistedTorrents.map((torrent) => [torrent.id, torrent]))
-  const currentById = new Map(persistedById)
-  for (const [id, torrent] of remoteTorrents) currentById.set(id, torrent)
-  for (const item of ordered) {
+  const [catalog, unchanged] = await Promise.all([
+    getMetadataByIds(env.DB, candidates.flatMap(item => item.current.alid ?? [])),
+    getTorrents(env.DB, unchangedTorrentIds, "display")
+  ])
+  const previous = new Map(unchanged.map(torrent => [torrent.id, torrent]))
+  for (const [id, torrent] of oldTorrents) if (torrent) previous.set(id, torrent)
+  const current = new Map(previous)
+  for (const [id, torrent] of remoteTorrents) current.set(id, torrent)
+  for (const item of candidates) {
     const previousIds = item.old?.trs ?? item.current.trs
-    const currentTorrents = item.current.trs.flatMap((id) => {
-      const torrent = currentById.get(id)
-      return torrent ? [torrent] : []
-    })
-    const previousTorrents = previousTorrentSnapshot(previousIds, persistedTorrents, beforeById)
-    notifications.push(...await prepareEntryNotifications(env, item.old, item.current, item.changes, item.torrentChanges, previousTorrents, currentTorrents))
+    const previousTorrents = previousIds.flatMap(id => previous.get(id) ?? [])
+    const currentTorrents = item.current.trs.flatMap(id => current.get(id) ?? [])
+    notifications.push(...prepareEntryNotifications(env, item, catalog, previousTorrents, currentTorrents))
+  }
+  for (const item of ordered) {
     const entryDiff = entryAuditDiff(item)
     if (entryDiff) auditDiffs.push(entryDiff)
   }
