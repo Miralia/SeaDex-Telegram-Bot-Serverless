@@ -92,26 +92,32 @@ export async function maintain(env: Env): Promise<void> {
   const results = await Promise.allSettled(workflows.map(async workflow => {
     const path = `/repos/${app.repository}/actions/workflows/${workflow}`
     const success = await checkWorkflow(env.DB, path, token)
-    await env.DB.prepare(
+    // value tracks the job, updated_at tracks the hourly check even when the job hasn't changed.
+    return env.DB.prepare(
       `INSERT INTO sync_state(name, value, updated_at) VALUES (?, ?, ?)
-       ON CONFLICT(name) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
-       WHERE sync_state.value IS NOT excluded.value`
-    ).bind(workflow, String(success), new Date().toISOString()).run()
+       ON CONFLICT(name) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`
+    ).bind(workflow, String(success), new Date().toISOString())
   }))
+  const updates = results.filter(result => result.status === "fulfilled").map(result => result.value)
+  if (updates.length) await env.DB.batch(updates)
   const errors = results.filter(result => result.status === "rejected")
   if (errors.length) throw new AggregateError(errors.map(result => result.reason), "Workflow checks failed")
 }
 
 export async function readiness(env: Env) {
   const { results } = await env.DB.prepare(
-    "SELECT name, value FROM sync_state WHERE name IN ('sync_heartbeat', 'backup.yml', 'metadata.yml')"
-  ).all<{ name: string; value: string }>()
-  const times = new Map(results.map(row => [row.name, Number(row.value)]))
-  const fresh = (name: string, maxAge: number) => {
-    const age = Date.now() - (times.get(name) ?? 0)
+    "SELECT name, value, updated_at FROM sync_state WHERE name IN ('sync_heartbeat', 'backup.yml', 'metadata.yml')"
+  ).all<{ name: string; value: string; updated_at: string }>()
+  const rows = new Map(results.map(row => [row.name, row]))
+  const now = Date.now()
+  const fresh = (time: number, maxAge: number) => {
+    const age = now - time
     return age >= 0 && age <= maxAge
   }
-  const sync = fresh("sync_heartbeat", hour / 2)
-  const jobs = env.MAINTENANCE_APP ? workflows.every(job => fresh(job, 48 * hour)) : null
-  return { ok: sync && jobs !== false, sync, jobs }
+  const sync = fresh(Number(rows.get("sync_heartbeat")?.value), hour / 2)
+  const jobs = env.MAINTENANCE_APP ? workflows.every(job => fresh(Number(rows.get(job)?.value), 48 * hour)) : null
+  const maintenance = env.MAINTENANCE_APP
+    ? workflows.every(job => fresh(Date.parse(rows.get(job)?.updated_at ?? ""), 2.5 * hour))
+    : null
+  return { ok: sync && jobs !== false && maintenance !== false, sync, jobs, maintenance }
 }

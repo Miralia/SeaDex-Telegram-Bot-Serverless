@@ -54,8 +54,9 @@ Without the secret, GitHub alone schedules the jobs and can suspend them after
 60 days of repository inactivity.
 
 Monitor `/health/ready` externally with HEAD or GET. HTTP 503 indicates an unavailable DB,
-a sync heartbeat older than 30 minutes, or a monitored job older than 48 hours.
-`jobs: null` indicates that GitHub monitoring is unconfigured. `GET /health`
+a sync heartbeat older than 30 minutes, a workflow check older than 150 minutes
+(`maintenance: false`), or a job without a successful run in 48 hours (`jobs: false`).
+Both GitHub fields are null when the App is unconfigured. `GET /health`
 checks HTTP liveness only. A push interrupted after its durable claim stays
 flagged as unconfirmed. Verify delivery before explicitly replaying it.
 
