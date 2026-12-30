@@ -36,6 +36,24 @@ for (const [name, runs, expected] of [
   })
 }
 
+test('HEAD monitors get the same health status without a body or an extra D1 read', async t => {
+  const { env, state, calls } = fixture(t)
+  async function check(path, expected, reads) {
+    const before = calls.length
+    const response = await worker.fetch(new Request('https://local.invalid' + path, { method: 'HEAD' }), env)
+    assert.equal(response.status, expected)
+    assert.equal(response.body, null)
+    assert.equal(response.headers.get('cache-control'), 'no-store')
+    assert.equal(calls.length - before, reads)
+  }
+  await check('/health/ready', 200, 1)
+  state('sync_heartbeat', Date.now() - hour)
+  await check('/health/ready', 503, 1)
+  await check('/health', 200, 0)
+  env.PUBLIC_API_RATE_LIMITER = { limit: async () => ({ success: false }) }
+  await check('/health/ready', 429, 0)
+})
+
 test('hourly cron authenticates, restores inactive workflow, respects manual pause and reports stale jobs', async t => {
   const { env, fetch, state, sql } = fixture(t)
   const { privateKey } = await generateKeyPair('RS256', { extractable: true })

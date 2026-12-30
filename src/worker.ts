@@ -27,6 +27,17 @@ async function publicApiLimit(request: Request, env: Env): Promise<Response | nu
   }
 }
 
+async function readyResponse(request: Request, env: Env): Promise<Response> {
+  const limited = await publicApiLimit(request, env)
+  if (limited) return limited
+  try {
+    const status = await readiness(env)
+    return json(status, status.ok ? 200 : 503)
+  } catch {
+    return json({ ok: false }, 503)
+  }
+}
+
 function isAuthorizedWebhook(request: Request, env: Env): boolean {
   return request.headers.get("X-Telegram-Bot-Api-Secret-Token") === env.TELEGRAM_WEBHOOK_SECRET
 }
@@ -38,17 +49,10 @@ function isAuthorizedReplay(request: Request, env: Env): boolean {
 const worker: ExportedHandler<Env, SyncMessage> = {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url)
-    if (request.method === "GET" && url.pathname === "/health") return json({ ok: true })
-
-    if (request.method === "GET" && url.pathname === "/health/ready") {
-      const limited = await publicApiLimit(request, env)
-      if (limited) return limited
-      try {
-        const status = await readiness(env)
-        return json(status, status.ok ? 200 : 503)
-      } catch {
-        return json({ ok: false }, 503)
-      }
+    if ((request.method === "GET" || request.method === "HEAD") &&
+        (url.pathname === "/health" || url.pathname === "/health/ready")) {
+      const response = url.pathname === "/health" ? json({ ok: true }) : await readyResponse(request, env)
+      return request.method === "HEAD" ? new Response(null, response) : response
     }
 
     if (request.method === "GET" && url.pathname === "/api/search") {
