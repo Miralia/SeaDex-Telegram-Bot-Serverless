@@ -27,6 +27,8 @@ Create a GitHub Environment named `production` with these secrets:
 Add these environment variables:
 
 - `METADATA_D1_DATABASE`: `seadex`
+- `BACKUP_GPG_PUBLIC_KEY` holds the ASCII-armored public encryption key for
+  D1 artifacts. Keep the private key offline. See [backup recovery](docs/backup.md).
 
 `WORKER_URL` should contain the public Worker URL without `/telegram` and is
 kept as a GitHub Environment secret because it is used to configure the

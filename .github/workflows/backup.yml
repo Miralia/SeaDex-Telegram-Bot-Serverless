@@ -45,13 +45,22 @@ jobs:
           }
           ./scripts/backup-d1.sh backups
 
+      - name: Encrypt the verified backup for public artifact storage
+        working-directory: backups
+        shell: bash
+        env:
+          BACKUP_GPG_PUBLIC_KEY: ${{ vars.BACKUP_GPG_PUBLIC_KEY }}
+        run: |
+          : "${BACKUP_GPG_PUBLIC_KEY:?Set the backup recipient in the production environment}"
+          printf '%s\n' "$BACKUP_GPG_PUBLIC_KEY" > "$RUNNER_TEMP/recipient.asc"
+          tar -cf - ./*.sql.gz ./*.sql.gz.sha256 ./*.sql.gz.manifest.json |
+            gpg --batch --compress-algo none --recipient-file "$RUNNER_TEMP/recipient.asc" \
+              --output d1-backup.tar.gpg --encrypt
+
       - uses: actions/upload-artifact@v7
         with:
           name: d1-backup-${{ github.run_number }}
-          path: |
-            backups/*.sql.gz
-            backups/*.sql.gz.sha256
-            backups/*.sql.gz.manifest.json
+          path: backups/d1-backup.tar.gpg
           retention-days: 14
           if-no-files-found: error
           overwrite: true
@@ -70,7 +79,6 @@ jobs:
                 const m = JSON.parse(fs.readFileSync(process.argv[1], "utf8"))
                 console.log(`- archive: \`${m.archive}\``)
                 console.log(`- sha256: \`${m.sha256}\``)
-                console.log(`- time travel bookmark: \`${m.time_travel_bookmark}\``)
                 console.log("- rows: " + Object.entries(m.row_counts).map(([t, n]) => `${t}=${n}`).join(", "))
               ' "$manifest"
             done

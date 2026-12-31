@@ -18,9 +18,8 @@ what to do when something breaks.
 | `sync_runs`, `sync_diffs` | ~1.7k | Sync audit history | No |
 | `stats`, `metadata_stats`, `metadata_builds` | 3 | Cached counters | Yes |
 
-Nothing in the database is user-uploaded or unique content: it mirrors SeaDex
-and public anime metadata. The unrecoverable parts are the audit trail and any
-notification that had not been delivered yet.
+The outbox contains Telegram destination IDs and queued message bodies. Treat
+the entire export as private, including copies sent to optional destinations.
 
 ## Layer 1 — Time Travel (already on)
 
@@ -80,11 +79,33 @@ Destinations, in order of durability:
    under the 50 MB Bot API limit, and the copy lives outside the Cloudflare
    account. It is a chat folder rather than a backup service, so treat it as a
    second copy, not the system of record.
-3. **Actions artifact** — always uploaded, 14 day retention. Convenient, but it
-   expires and it shares storage with the repository.
+3. **Actions artifact** retains an encrypted bundle for 14 days. The workflow
+   fails if encryption fails. Local exports and optional R2 and Telegram
+   copies use the original archive format.
 
-To retrieve an archive by hand, download the artifact from the workflow run, or
-list the destination: `npx wrangler r2 object get <bucket>/<archive> --file`.
+### Recover an Actions artifact
+
+Set the production environment variable `BACKUP_GPG_PUBLIC_KEY` to the complete
+ASCII-armored public key of a dedicated GnuPG encryption recipient. Keep the
+matching private key in independent secure storage. When rotating the key,
+retain previous private keys for as long as you keep their backups.
+
+Download and unzip the artifact from the workflow run. With the private key
+imported into your local GnuPG keyring, run from the repository root in Bash
+using a fresh recovery directory.
+
+```sh
+set -eo pipefail
+umask 077
+mkdir -p backups
+mkdir backups/recovery
+gpg --output backups/recovery/backup.tar --decrypt /path/to/d1-backup.tar.gpg
+tar -xf backups/recovery/backup.tar -C backups/recovery
+./scripts/restore-d1.sh --verify backups/recovery/*.sql.gz
+```
+
+Older unencrypted artifacts contain the archive and manifest directly and
+can go straight to `--verify`.
 
 ### Why the dump is table-by-table
 
