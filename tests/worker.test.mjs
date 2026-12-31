@@ -102,10 +102,36 @@ test('skip aggregate scans for text edits, refresh when membership changes', asy
   assert.equal(sql.prepare('SELECT incomplete_count FROM stats').get().incomplete_count, 1)
 })
 
-function pendingPush(sql) {
-  const data = JSON.stringify({ chatId: '123', metadata: { title: 'Bocchi' }, caption: 'news' })
+function pendingPush(sql, replyMarkup) {
+  const data = JSON.stringify({ chatId: '123', metadata: { title: 'Bocchi' }, caption: 'news', replyMarkup })
   sql.prepare("INSERT INTO notification_outbox(chat_id, payload, available_at, created_at) VALUES ('123', ?, '2000', '2000')").run(data)
 }
+
+test('relative and malformed button URLs in a queued push do not block valid links', async t => {
+  const { env, sql, sent } = fixture(t)
+  const valid = { text: 'Alt', url: 'https://example.org/view/12' }
+  pendingPush(sql, { inline_keyboard: [
+    [{ text: 'Best', url: '/torrent/12345' }, valid],
+    [{ text: 'Alt', url: 'https://bad host' }]
+  ] })
+  await runSyncTick(env)
+  assert.equal(sent.length, 1)
+  assert.deepEqual(sent[0].reply_markup.inline_keyboard, [[valid]])
+  assert.ok(sql.prepare('SELECT sent_at FROM notification_outbox').get().sent_at)
+})
+
+test('an explicit Telegram button rejection permits one retry without the keyboard', async t => {
+  const { env, sql, fetch, sent } = fixture(t)
+  pendingPush(sql, { inline_keyboard: [[{ text: 'Best', url: 'https://example.org/view/42' }]] })
+  fetch.mock.mockImplementationOnce(() => Response.json({
+    ok: false, description: 'Bad Request: BUTTON_URL_INVALID'
+  }, { status: 400 }))
+  await runSyncTick(env)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].reply_markup, undefined)
+  assert.equal(sent[0].text, 'news')
+  assert.ok(sql.prepare('SELECT sent_at FROM notification_outbox').get().sent_at)
+})
 
 test('a crash after publishing cannot cause a second send', async t => {
   const { env, sql, sent } = fixture(t)

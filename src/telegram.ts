@@ -171,9 +171,19 @@ async function telegramOnce(env: Env, method: string, body: Record<string, unkno
   return payload as Record<string, unknown>
 }
 
+// Check the serialized keyboard here so older outbox rows and new inline edits
+// get the same treatment, after tracker-specific link expansion.
+function filterButtonLinks(body: Record<string, unknown>): Record<string, unknown> {
+  const markup = body.reply_markup as { inline_keyboard?: { url?: string }[][] } | undefined
+  if (!Array.isArray(markup?.inline_keyboard)) return body
+  const rows = markup.inline_keyboard.map(row => row.filter(({ url }) =>
+    url === undefined || (/^https?:\/\//i.test(url) && URL.canParse(url))
+  )).filter(row => row.length)
+  return { ...body, reply_markup: rows.length ? { ...markup, inline_keyboard: rows } : undefined }
+}
+
 async function telegram(env: Env, method: string, body: Record<string, unknown>, deferRateLimit = false): Promise<Record<string, unknown>> {
-  let requestBody = body
-  let usedPlainFallback = false
+  let requestBody = filterButtonLinks(body)
   const sends = TELEGRAM_SEND_METHODS.has(method)
   for (let attempt = 0; attempt < TELEGRAM_MAX_ATTEMPTS; attempt += 1) {
     try {
@@ -183,18 +193,22 @@ async function telegram(env: Env, method: string, body: Record<string, unknown>,
         ? error
         : new TelegramApiError(method, 0, error instanceof Error ? error.message : String(error))
 
-      // A rejected parse leaves the message unpublished, so the plain-text
-      // retry stays safe for sends too.
-      if (!usedPlainFallback && apiError.status === 400 && /can't parse entities|can't find end of the entity/i.test(apiError.description) && body.parse_mode === "MarkdownV2" && (method === "sendMessage" || method === "sendPhoto")) {
-        requestBody = plainBody(body)
-        usedPlainFallback = true
+      // Each explicit rejection removes the offending field once. Keep any
+      // previous fallback if both the keyboard and the Markdown were rejected.
+      if (apiError.status === 400 && !apiError.deliveryUnknown && requestBody.reply_markup &&
+          /BUTTON_URL_INVALID|inline keyboard button URL .* is invalid/i.test(apiError.description)) {
+        requestBody = { ...requestBody, reply_markup: undefined }
+        attempt -= 1
+        continue
+      }
+      if (sends && apiError.status === 400 && requestBody.parse_mode === "MarkdownV2" &&
+          /can't parse entities|can't find end of the entity/i.test(apiError.description)) {
+        requestBody = plainBody(requestBody)
         attempt -= 1
         console.warn(`Telegram ${method}: retrying with plain text fallback`)
         continue
       }
-      // Only a 429 proves a send was refused. Everything else may already be
-      // published, and re-sending is what duplicates posts, so those failures
-      // are surfaced for the outbox to record rather than retried here.
+      // Only retry an identical send for an explicit rate limit.
       if (deferRateLimit && apiError.status === 429) throw apiError
       const canRetry = sends ? apiError.status === 429 && !apiError.deliveryUnknown : apiError.retryable
       if (!canRetry || attempt === TELEGRAM_MAX_ATTEMPTS - 1) throw apiError
