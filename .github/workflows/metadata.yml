@@ -52,10 +52,21 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           bash scripts/prepare-wrangler-config.sh .wrangler/seadex-wrangler.toml
-          npx wrangler d1 execute "$D1_DATABASE" --remote --json --config .wrangler/seadex-wrangler.toml \
-            --command "SELECT (SELECT updated_at FROM metadata_stats WHERE id=1) AS imported_at,
-              (SELECT count(*) FROM entries) AS entry_count,
-              (SELECT json_group_array(anilist_id) FROM anime_metadata) AS catalog_ids" > .wrangler/catalog.json
+          # Wrangler also sends JSON errors to stdout. Keep the catalog private
+          # and report only the exit status while retrying this read-only query.
+          for attempt in 1 2 3; do
+            if npx wrangler d1 execute "$D1_DATABASE" --remote --json --config .wrangler/seadex-wrangler.toml \
+              --command "SELECT (SELECT updated_at FROM metadata_stats WHERE id=1) AS imported_at,
+                (SELECT count(*) FROM entries) AS entry_count,
+                (SELECT json_group_array(anilist_id) FROM anime_metadata) AS catalog_ids" > .wrangler/catalog.json; then
+              break
+            else
+              status=$?
+              echo "D1 catalog read attempt $attempt failed with exit code $status" >&2
+              if (( attempt == 3 )); then exit "$status"; fi
+              sleep "$((attempt * 5))"
+            fi
+          done
       - name: Build metadata
         env:
           ANILIST_MODE_INPUT: ${{ inputs.anilist_mode || 'incremental' }}
